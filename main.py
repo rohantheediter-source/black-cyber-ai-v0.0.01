@@ -608,6 +608,10 @@ class BlackCyberAILive:
         self._platform_notes_shown = False
         self.ui             = ui
         self._asst_name     = "Black Cyber AI"   # updated each session from config
+        self._last_hud_state = "IDLE"
+        self._active_voice   = get_voice()
+        self._active_live_model = LIVE_MODEL
+        self._last_ws_audio_ts = 0.0
         self.session              = None
         self.audio_in_queue       = None
         self.out_queue            = None
@@ -1614,6 +1618,7 @@ class BlackCyberAILive:
             parts.append(mem_str)
         parts.append(sys_prompt)
 
+        self._active_voice = get_voice()
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
@@ -1645,7 +1650,7 @@ class BlackCyberAILive:
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=get_voice()
+                        voice_name=self._active_voice
                     )
                 )
             ),
@@ -2791,7 +2796,15 @@ class BlackCyberAILive:
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
                     )
-                    self.ui.write_log(f"[Web]: {text}")
+                    self.ui.write_log(f"You: {text}")
+                    self._session_log.append(f"User: {text}")
+                    if self._dashboard:
+                        await self._dashboard.broadcast({
+                            "type": "log",
+                            "speaker": "user",
+                            "text": text,
+                            "ts": datetime.now().isoformat(),
+                        })
                 else:
                     print(f"[Dashboard] Dropped command (no session): {text}")
             except asyncio.TimeoutError:
@@ -2799,6 +2812,69 @@ class BlackCyberAILive:
             except Exception as e:
                 print(f"[Dashboard] Command error: {e}")
                 await asyncio.sleep(0.5)
+
+    def _wire_web_telemetry_hooks(self) -> None:
+        """Mirror HUD state, logs, and throttled audio level into DashboardServer WebSockets."""
+        if getattr(self, "_web_hooks_wired", False) or self._dashboard is None:
+            return
+        self._web_hooks_wired = True
+        dash = self._dashboard
+
+        orig_set_state = self.ui.set_state
+        orig_set_audio = self.ui.set_audio_level
+        orig_write_log = self.ui.write_log
+        orig_show_content = self.ui.show_content
+
+        def _norm_state(raw: str) -> str:
+            s = str(raw or "IDLE").strip().upper()
+            if s == "SLEEPING":
+                return "IDLE"
+            if s in ("IDLE", "LISTENING", "THINKING", "SPEAKING", "PROCESSING", "SUCCESS", "ERROR"):
+                return s
+            return "IDLE"
+
+        def _set_state_proxy(state: str):
+            norm = _norm_state(state)
+            self._last_hud_state = norm
+            orig_set_state(state)
+            dash.broadcast_threadsafe({
+                "type": "state",
+                "state": norm,
+                "awake": bool(getattr(self, "_awake", True)),
+            })
+
+        def _set_audio_proxy(level: float):
+            orig_set_audio(level)
+            now = time.monotonic()
+            lvl = max(0.0, min(1.0, float(level or 0.0)))
+            if (lvl > 0.02 and (now - self._last_ws_audio_ts) >= 0.08) or (
+                lvl <= 0.02 and (now - self._last_ws_audio_ts) >= 0.25
+            ):
+                self._last_ws_audio_ts = now
+                dash.broadcast_threadsafe({"type": "audio_level", "level": round(lvl, 3)})
+
+        def _write_log_proxy(text: str):
+            orig_write_log(text)
+            msg = str(text or "")
+            if msg and not (msg.startswith("You: ") or msg.startswith(f"{self._asst_name}: ")):
+                dash.broadcast_threadsafe({
+                    "type": "sys",
+                    "text": msg,
+                    "ts": datetime.now().isoformat(),
+                })
+
+        def _show_content_proxy(title: str, body: str):
+            orig_show_content(title, body)
+            dash.broadcast_threadsafe({
+                "type": "content",
+                "title": str(title or ""),
+                "text": str(body or "")[:4000],
+            })
+
+        self.ui.set_state = _set_state_proxy
+        self.ui.set_audio_level = _set_audio_proxy
+        self.ui.write_log = _write_log_proxy
+        self.ui.show_content = _show_content_proxy
 
     # ── main loop ───────────────────────────────────────────────────────────
 
@@ -2954,10 +3030,15 @@ class BlackCyberAILive:
         try:
             from dashboard.server import DashboardServer
             self._dashboard = DashboardServer()
+            self._dashboard.attach_backend(self, self._loop)
             self._dashboard.set_connect_callback(self._on_phone_connected)
+            self._wire_web_telemetry_hooks()
             self._dashboard_task = self._keep_task(asyncio.create_task(self._dashboard.serve()))
             # Runs for the whole lifetime, not just inside an active session
             self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
+            if getattr(self.ui, "_is_headless", False):
+                _pin = self._dashboard.new_key()
+                print(f"[Dashboard] One-time Web GUI pairing PIN (valid 10m): {_pin}")
         except Exception as e:
             print(f"[Dashboard] Disabled: {e}")
             self._dashboard = None
@@ -2979,6 +3060,7 @@ class BlackCyberAILive:
                 global LIVE_MODEL
                 LIVE_MODEL = _gemini.live_model()
                 live_model = LIVE_MODEL
+                self._active_live_model = live_model
                 print(f"[BCAI] Live model: {live_model}")
 
                 _resumed_with = self._resume_handle is not None
@@ -3232,7 +3314,10 @@ class BlackCyberAILive:
                 # Invalid API key — stop hammering the API, prompt re-configuration
                 if "API key not valid" in err_str or "1007" in err_str:
                     self.ui.write_log("ERR: API key invalid — please re-enter your key.")
-                    self.ui.set_state("SLEEPING")
+                    self.ui.set_state("ERROR")
+                    if getattr(self.ui, "_is_headless", False):
+                        print("[BCAI] Gemini Live API key rejected — check config/api_keys.json.", file=sys.stderr)
+                        break
                     self.ui.prompt_reconfig()
                     while not self.ui._win._ready:
                         await asyncio.sleep(1)
@@ -3343,8 +3428,127 @@ def _start_instance_server(name: str, on_raise):
         return None
 
 
+class _HeadlessWindowStub:
+    def __init__(self):
+        self._ready = True
+
+
+class HeadlessBackendUI:
+    """Thread-safe non-Qt adapter implementing BlackCyberAIUI contract for --headless mode."""
+
+    def __init__(self):
+        from memory.config_manager import get_assistant_name
+        self._is_headless = True
+        self._closed = False
+        self.muted = False
+        self.current_file = None
+        self.assistant_name = get_assistant_name()
+        self._win = _HeadlessWindowStub()
+
+        self.on_text_command = None
+        self.on_remote_clicked = None
+        self.on_interrupt = None
+        self.on_voice_change = None
+        self.on_audio_device_change = None
+        self.on_push_to_talk = None
+        self.ptt_hold = None
+        self.get_plugins = None
+        self.get_plugin_settings = None
+        self.on_wake_toggle = None
+        self.on_wake_manual = None
+        self.wake_get_state = None
+        self.wake_is_ready = None
+        self.on_wake_install = None
+        self.request_say = None
+        self.tool_catalog = None
+        self.run_tool = None
+
+    def set_state(self, state: str):
+        print(f"[State] {state}")
+
+    def set_audio_level(self, level: float) -> None:
+        pass
+
+    def push_visemes(self, frames, hop: float, at: float) -> None:
+        pass
+
+    def write_log(self, text: str) -> None:
+        print(f"[BCAI] {text}")
+
+    def show_confirm(self, title: str, detail: str) -> None:
+        print(f"[Confirm] {title}: {detail}")
+
+    def hide_confirm(self) -> None:
+        pass
+
+    def show_content(self, title: str, text: str) -> None:
+        print(f"[Content] {title}: {str(text)[:200]}")
+
+    def show_code_job(self, job: dict) -> None:
+        pass
+
+    def show_quiz(self, topic: str, questions, grade=None) -> None:
+        pass
+
+    def hide_quiz(self) -> None:
+        pass
+
+    def show_review(self, title: str, summary: str, findings, unclear=None) -> None:
+        pass
+
+    def prompt_reconfig(self) -> None:
+        self._win._ready = False
+
+    def show_camera_frame(self, img_bytes: bytes) -> None:
+        pass
+
+    def show_video(self, source: str, title: str = "", muted: bool = True, audio_source: str = "") -> None:
+        pass
+
+    def stop_video(self) -> None:
+        pass
+
+    def start_camera_stream(self) -> None:
+        pass
+
+    def stop_camera_stream(self) -> None:
+        pass
+
+    def notify_phone_connected(self) -> None:
+        print("[Dashboard] Web/remote client authenticated.")
+
+    def wait_for_api_key(self) -> bool:
+        from memory.config_manager import is_configured
+        return is_configured()
+
+    def request_quit(self) -> None:
+        self._closed = True
+
+
+def _run_headless():
+    ui = HeadlessBackendUI()
+    if not ui.wait_for_api_key():
+        print("[BCAI] Gemini API key missing in config/api_keys.json.", file=sys.stderr)
+        sys.exit(1)
+    bcai = BlackCyberAILive(ui)
+    print("[BCAI] Running in headless Web Backend mode (Gemini Live + FastAPI Dashboard).")
+    try:
+        asyncio.run(bcai.run())
+    except KeyboardInterrupt:
+        print("\n[BCAI] Shutting down headless backend...")
+    finally:
+        try:
+            bcai.finish()
+        except Exception as e:
+            print(f"[BCAI] finish: {e!r}")
+
+
 def main():
     os.chdir(_APP_DIR)
+
+    if "--headless" in sys.argv or "--web-only" in sys.argv:
+        _run_headless()
+        return
 
     inst_name = _instance_socket_name()
     if _focus_existing_instance(inst_name):

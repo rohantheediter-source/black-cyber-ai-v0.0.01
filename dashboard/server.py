@@ -23,10 +23,12 @@ from pathlib import Path
 _DEPS_OK = False
 try:
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
+    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
     import uvicorn
     _DEPS_OK = True
 except ImportError:
+    CORSMiddleware = None
     pass
 
 # python-multipart is required for file uploads — optional dependency
@@ -740,9 +742,26 @@ class DashboardServer:
         self._bind_error: str = ""
         self._servers: list = []
         self._redir_task: asyncio.Task | None = None
+        self._backend                     = None
+        self._loop                        = None
         self._login_html                  = _read("login.html")
         self._app_html                    = _read("app.html")
         self.app                          = self._build_app()
+
+    def attach_backend(self, backend, loop=None) -> None:
+        """Bind active BlackCyberAILive instance and its asyncio loop for Web GUI bridge."""
+        self._backend = backend
+        if loop is not None:
+            self._loop = loop
+
+    def broadcast_threadsafe(self, msg: dict) -> None:
+        """Emit a WebSocket broadcast safely from any worker or UI thread."""
+        loop = self._loop
+        if loop is not None and loop.is_running() and self._clients:
+            try:
+                asyncio.run_coroutine_threadsafe(self.broadcast(msg), loop)
+            except Exception:
+                pass
 
     # ── one-time key management ───────────────────────────────────────────
 
@@ -848,6 +867,19 @@ class DashboardServer:
 
     def _build_app(self) -> "FastAPI":
         app = FastAPI(docs_url=None, redoc_url=None)
+        if CORSMiddleware is not None:
+            app.add_middleware(
+                CORSMiddleware,
+                allow_origins=[
+                    "http://127.0.0.1:5173",
+                    "http://localhost:5173",
+                    "http://127.0.0.1:4173",
+                    "http://localhost:4173",
+                ],
+                allow_credentials=True,
+                allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+                allow_headers=["Authorization", "Content-Type"],
+            )
 
         def _valid(tok: str) -> bool:
             """Is this token live? Expired ones are dropped as they are found,
@@ -906,16 +938,18 @@ class DashboardServer:
                 self._throttle.clear(who)
                 del self._pending_keys[entered]          # one-time use
                 tok = secrets.token_urlsafe(32)
+                dev_tok = secrets.token_urlsafe(32)
                 self._tokens[tok] = time.time()
                 self._token_keys[tok] = entered
                 self._aes_key(entered)                   # pre-derive & cache
+                self._device_sessions[dev_tok] = {"session_key": entered}
                 if self._connect_callback:
                     self._connect_callback()
                 asyncio.create_task(self.broadcast(
                     {"type": "sys", "text": "Remote connection established."}
                 ))
                 # Bearer token in response body — no cookies needed (works on any browser/HTTP)
-                return JSONResponse({"ok": True, "token": tok})
+                return JSONResponse({"ok": True, "token": tok, "device_token": dev_tok})
             self._throttle.record_failure(who)
             return JSONResponse({"ok": False, "error": "Invalid or expired key"},
                                 status_code=401)
@@ -1184,6 +1218,12 @@ class DashboardServer:
                 pass
             finally:
                 self._clients.discard(websocket)
+
+        try:
+            from dashboard.web_bridge import register_routes
+            register_routes(app, self, _auth)
+        except Exception as _bridge_err:
+            print(f"[Dashboard] Web bridge unavailable: {_bridge_err}")
 
         return app
 
