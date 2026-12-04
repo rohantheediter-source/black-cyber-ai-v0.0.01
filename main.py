@@ -1,16 +1,23 @@
 import platform as _platform
 import subprocess as _subprocess
 
-# ── Nuclear: force CREATE_NO_WINDOW on EVERY subprocess call on Windows ───────
-# This patches Popen itself, so no per-file flag is needed anywhere.
+# ── Force CREATE_NO_WINDOW on background subprocess calls on Windows ──────────
+# Keeps background helper commands from flashing consoles, while preserving
+# explicit interactive console launches (CREATE_NEW_CONSOLE / DETACHED_PROCESS).
 if _platform.system() == "Windows":
     _OrigPopen = _subprocess.Popen
+    _INTERACTIVE_FLAGS = (
+        getattr(_subprocess, "CREATE_NEW_CONSOLE", 0x10)
+        | getattr(_subprocess, "DETACHED_PROCESS", 0x08)
+    )
 
     class _Popen(_OrigPopen):
         def __init__(self, args, **kw):
-            kw["creationflags"] = kw.get("creationflags", 0) | _subprocess.CREATE_NO_WINDOW
-            kw.pop("startupinfo", None)   # drop any stale/shared STARTUPINFO
-            super().__init__(args, **                       kw)
+            flags = kw.get("creationflags", 0) or 0
+            if not (flags & _INTERACTIVE_FLAGS):
+                kw["creationflags"] = flags | _subprocess.CREATE_NO_WINDOW
+                kw.pop("startupinfo", None)   # drop any stale/shared STARTUPINFO
+            super().__init__(args, **kw)
 
     _subprocess.Popen = _Popen
 
@@ -22,12 +29,41 @@ if _platform.system() == "Windows":
 # because most of these prints sit inside the receive loop it takes the session
 # down on startup. Reconfiguring to UTF-8 with a replacement fallback costs
 # nothing and makes the app launch the same way in every locale.
+import os as _os
 import sys as _sys
+from pathlib import Path as _Path
+
+_GUI_LOG_STREAM = None
+
+
+def _open_gui_log_stream():
+    global _GUI_LOG_STREAM
+    if _GUI_LOG_STREAM is not None:
+        return _GUI_LOG_STREAM
+    try:
+        log_dir = _Path(__file__).resolve().parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "bcai_desktop.log"
+        if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+            log_path.write_text("", encoding="utf-8")
+        _GUI_LOG_STREAM = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        return _GUI_LOG_STREAM
+    except Exception:
+        try:
+            _GUI_LOG_STREAM = open(_os.devnull, "w", encoding="utf-8", errors="replace")
+            return _GUI_LOG_STREAM
+        except Exception:
+            return None
+
 
 for _stream in ("stdout", "stderr"):
     try:
         _s = getattr(_sys, _stream, None)
-        if _s is not None and hasattr(_s, "reconfigure"):
+        if _s is None:
+            _fallback = _open_gui_log_stream()
+            if _fallback is not None:
+                setattr(_sys, _stream, _fallback)
+        elif hasattr(_s, "reconfigure"):
             _s.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass          # pythonw / redirected pipes / anything exotic — never fatal
@@ -42,6 +78,20 @@ except Exception as _e:
     print(f"[tls] not installed: {type(_e).__name__}")
 
 # ─────────────────────────────────────────────────────────────────────────────
+
+if "--telegram-service" in _sys.argv:
+    _TG_APP_DIR = _Path(__file__).resolve().parent
+    if str(_TG_APP_DIR) not in _sys.path:
+        _sys.path.insert(0, str(_TG_APP_DIR))
+    if getattr(_sys, "frozen", False):
+        _TG_EXE_DIR = _Path(_sys.executable).parent
+        if str(_TG_EXE_DIR) not in _sys.path:
+            _sys.path.insert(0, str(_TG_EXE_DIR))
+        _os.chdir(_TG_EXE_DIR)
+    else:
+        _os.chdir(_TG_APP_DIR)
+    from core.telegram.service import run_service_main as _run_telegram_service_main
+    raise SystemExit(_run_telegram_service_main())
 
 import asyncio
 import hashlib
@@ -61,6 +111,10 @@ from pathlib import Path
 _APP_DIR = Path(__file__).resolve().parent
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
+if getattr(sys, "frozen", False):
+    _EXE_DIR = Path(sys.executable).parent
+    if str(_EXE_DIR) not in sys.path:
+        sys.path.insert(0, str(_EXE_DIR))
 
 import sounddevice as sd
 import numpy as np
@@ -601,6 +655,64 @@ def _keep_context_of(exc: BaseException) -> bool:
     return True
 
 
+def _parse_go_away_seconds(time_left) -> float | None:
+    """Parse Gemini Live GoAway `time_left` (str, timedelta, numeric, or Duration) to seconds."""
+    if time_left is None:
+        return None
+    if isinstance(time_left, (int, float)):
+        return max(0.0, float(time_left))
+    if hasattr(time_left, "total_seconds"):
+        try:
+            return max(0.0, float(time_left.total_seconds()))
+        except Exception:
+            return None
+    if hasattr(time_left, "seconds"):
+        try:
+            secs = float(getattr(time_left, "seconds", 0) or 0)
+            nanos = float(getattr(time_left, "nanos", 0) or 0)
+            return max(0.0, secs + nanos / 1_000_000_000.0)
+        except Exception:
+            return None
+    raw = str(time_left).strip().lower()
+    if not raw:
+        return None
+    try:
+        import re as _re
+        total = 0.0
+        matched = False
+        for val, unit in _re.findall(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)?", raw):
+            if not val:
+                continue
+            num = float(val)
+            matched = True
+            if unit == "ms":
+                total += num / 1000.0
+            elif unit == "m":
+                total += num * 60.0
+            elif unit == "h":
+                total += num * 3600.0
+            else:
+                total += num
+        return max(0.0, total) if matched else None
+    except Exception:
+        return None
+
+
+def _disconnect_ui_state(
+    shutting_down: bool,
+    wake_enabled: bool,
+    awake: bool,
+) -> tuple[str, str]:
+    """Return `(ui_state, dashboard_status)` after a Live session exits.
+
+    Only enter `SLEEPING` when shutting down or genuinely gated by wake-word sleep.
+    An awake session that is seamlessly rotating or reconnecting stays `THINKING`.
+    """
+    if shutting_down or (wake_enabled and not awake):
+        return ("SLEEPING", "sleeping")
+    return ("THINKING", "thinking")
+
+
 class BlackCyberAILive:
     def __init__(self, ui: BlackCyberAIUI):
         # Platform limits are announced once per run, not once per
@@ -619,6 +731,10 @@ class BlackCyberAILive:
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
+        self._call_exclusive      = False   # True during auto-responder call assist; pauses room mic
+        self._call_audio_queue    = None
+        self._call_echo           = EchoGuard()
+        self._whatsapp_call       = None
         self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
         self._vision_cam_active    = False   # True if camera was opened for vision → auto-close after response
         self._vision_close_pending = False   # True after vision injected; next turn_complete closes camera
@@ -627,6 +743,9 @@ class BlackCyberAILive:
         self._interrupted          = False   # True while discarding audio after user interrupt
         self._interrupt_seq        = 0       # increments on every interrupt() to abort active playback slices
         self._turn_active          = False   # True while server/engine is mid-turn generating output
+        self._tool_active          = False   # True while executing model tool calls
+        self._go_away_pending      = False   # True after server sends GoAway for the active session
+        self._go_away_task         = None    # asyncio.Task waiting for turn end / deadline before reconnect
         self._ambient_floor        = 0.0     # adaptive quiet-room mic level baseline for barge-in
         # Which engine is holding the conversation, and what it can do.
         # None means Gemini Live — the default and, unless somebody has gone to
@@ -772,6 +891,20 @@ class BlackCyberAILive:
         except Exception as e:
             print(f"[Routines] unavailable, using the fixed schedules: {e}")
 
+        # Real-time WhatsApp call detection + WASAPI loopback assistant
+        try:
+            from core.whatsapp_call import WhatsAppCallAssistant, attach_assistant
+            self._whatsapp_call = WhatsAppCallAssistant(
+                on_state_change=self._on_whatsapp_call_state,
+                on_call_audio=self._on_whatsapp_call_audio,
+                on_prompt=self._on_whatsapp_call_prompt,
+                on_log=self.ui.write_log,
+            )
+            attach_assistant(self._whatsapp_call)
+        except Exception as e:
+            print(f"[WhatsAppCall] unavailable: {e}")
+            self._whatsapp_call = None
+
         # ── Wake word ────────────────────────────────────────────────────────
         # _awake gates the mic (see _listen_audio) and the background speakers.
         # It is True whenever wake word is OFF, so default behaviour is unchanged.
@@ -850,9 +983,13 @@ class BlackCyberAILive:
             # Asleep with no detector running is asleep for good.
             if not (self._wake_detector and self._wake_detector.ready):
                 continue
+            wc = getattr(self, "_whatsapp_call", None)
+            if wc is not None and getattr(wc.snapshot, "assistant_active", False):
+                self._last_user_speech = time.monotonic()
+                continue
             with self._speaking_lock:
                 speaking = self._is_speaking
-            if speaking:
+            if speaking or self._turn_active or self._tool_active:
                 continue
             if (time.monotonic() - self._last_user_speech) > self._wake_sleep_timeout:
                 self.sleep(reason="no speech for 2 minutes")
@@ -954,11 +1091,27 @@ class BlackCyberAILive:
     # out now go through here, and every step on the way is bounded.
 
     def _keep_task(self, task: asyncio.Task) -> asyncio.Task:
-        """Hold a reference to a fire-and-forget task: the event loop keeps only
-        a weak one, and a task collected mid-run simply never finishes."""
+        """Hold a reference to a fire-and-forget task and log any unhandled exception."""
         tasks = self.__dict__.setdefault("_bg_tasks", set())
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
+
+        def _on_done(t: asyncio.Task) -> None:
+            tasks.discard(t)
+            if t.cancelled():
+                return
+            try:
+                exc = t.exception()
+            except Exception:
+                return
+            if exc is not None:
+                print(f"[BCAI] Background task failed: {type(exc).__name__}: {exc}")
+                traceback.print_exception(type(exc), exc, exc.__traceback__)
+                if t is getattr(self, "_dashboard_task", None):
+                    dash = getattr(self, "_dashboard", None)
+                    if dash is not None and not getattr(dash, "_bind_error", ""):
+                        dash._bind_error = f"{type(exc).__name__}: {exc}"
+
+        task.add_done_callback(_on_done)
         return task
 
     async def _wrap_up(self) -> None:
@@ -971,6 +1124,11 @@ class BlackCyberAILive:
             print(f"[BCAI] session summary not saved on exit: {e!r}")
 
     def _stop_input_helpers(self) -> None:
+        try:
+            from core import live_screen
+            live_screen.get_manager().stop_sharing(reason="app_shutdown", silent=True)
+        except Exception:
+            pass
         for attr in ("_wake_detector", "_ptt"):
             obj = getattr(self, attr, None)
             if obj is not None:
@@ -1020,6 +1178,11 @@ class BlackCyberAILive:
     def _stop_engines(self) -> None:
         """Routines stop firing; a running background task stops after the round
         in flight and stays `running` on disk, which the next launch resumes."""
+        try:
+            if getattr(self, "_whatsapp_call", None) is not None:
+                self._whatsapp_call.stop()
+        except Exception as e:
+            print(f"[WhatsAppCall] shutdown: {e}")
         try:
             if getattr(self, "_routines", None) is not None:
                 self._routines.shutdown()
@@ -1321,9 +1484,21 @@ class BlackCyberAILive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log(f"SYS: I'm asleep — say '{self._wake_phrase}' or tap WAKE NOW first.")
             return
+        self._last_user_speech = time.monotonic()
+        parts: list[dict[str, str]] = [{"text": text}]
+        try:
+            from core import live_screen as _live_screen
+            _mgr = _live_screen.get_manager()
+            if _mgr.is_sharing:
+                _mgr.notify_visual_refresh()
+                _ctx = _mgr.context_prompt_block()
+                if _ctx:
+                    parts.append({"text": _ctx})
+        except Exception:
+            pass
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
+                turns={"role": "user", "parts": parts},
                 turn_complete=True
             ),
             self._loop
@@ -1441,6 +1616,9 @@ class BlackCyberAILive:
         self._play_cursor = 0.0     # next batch starts a fresh timeline
         if self._turn_done_event:
             self._turn_done_event.clear()
+        dash = getattr(self, "_dashboard", None)
+        if dash is not None and dash.has_speaker_clients():
+            dash.broadcast_speaker_control_threadsafe({"type": "interrupt"})
         if self._engine is not None:
             try:
                 self._engine.interrupt()
@@ -1617,6 +1795,15 @@ class BlackCyberAILive:
         if mem_str:
             parts.append(mem_str)
         parts.append(sys_prompt)
+        try:
+            from core import skills_loader as _skills_loader
+            _skills_block = _skills_loader.format_skills_for_prompt(
+                _skills_loader.discover_skills(_APP_DIR)
+            )
+            if _skills_block:
+                parts.append(_skills_block)
+        except Exception:
+            pass
 
         self._active_voice = get_voice()
         cfg = dict(
@@ -1883,6 +2070,12 @@ class BlackCyberAILive:
                         "response": None, "session_memory": None}
                 r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
                 result = r or "Done."
+                try:
+                    from core import live_screen as _live_screen
+                    if _live_screen.get_manager().is_sharing:
+                        _live_screen.get_manager().notify_visual_refresh()
+                except Exception:
+                    pass
                 # web_search: mirror results to the on-screen content panel
                 if (name == "web_search" and r
                         and not r.startswith("No results")
@@ -1937,6 +2130,14 @@ class BlackCyberAILive:
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
+            if msg.get("kind") == "video":
+                await self.session.send_realtime_input(
+                    video=types.Blob(
+                        data=msg["data"],
+                        mime_type=msg.get("mime_type", "image/jpeg"),
+                    )
+                )
+                continue
             # Gemini 3.x Live rejects the old realtime_input.media_chunks field
             # (what `media=...` maps to) and closes the socket with a 1007. Send
             # mic / phone PCM through the new `audio` field instead. Queue items
@@ -1948,6 +2149,64 @@ class BlackCyberAILive:
                     mime_type=msg.get("mime_type", "audio/pcm"),
                 )
             )
+
+    def _enqueue_realtime_video(self, data: bytes, mime_type: str = "image/jpeg") -> None:
+        out_q = self.out_queue
+        if out_q is None or not data:
+            return
+        # Leave headroom for low-latency microphone PCM frames.
+        if out_q.qsize() >= 160:
+            return
+        try:
+            out_q.put_nowait({"kind": "video", "data": data, "mime_type": mime_type})
+        except asyncio.QueueFull:
+            pass
+
+    async def _stream_live_screen(self):
+        """Stream event-driven Live Screen Sharing frames & telemetry while sharing is active."""
+        from core import live_screen as _live_screen
+        mgr = _live_screen.get_manager()
+        loop = asyncio.get_running_loop()
+
+        def _on_frame(frame_bytes: bytes, _meta: dict) -> None:
+            if self._shutting_down or not mgr.is_sharing:
+                return
+            if self._wake_enabled and not self._awake:
+                return
+            if self._engine_caps is not None and not self._engine_caps.get("vision", True):
+                return
+            try:
+                loop.call_soon_threadsafe(self._enqueue_realtime_video, frame_bytes, "image/jpeg")
+            except RuntimeError:
+                pass
+
+        def _on_state(snap: dict) -> None:
+            if self._shutting_down:
+                return
+            upd = getattr(self.ui, "update_live_screen_state", None)
+            if callable(upd):
+                try:
+                    upd(snap)
+                except Exception:
+                    pass
+            if self._dashboard is not None:
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda s=snap: self._keep_task(
+                            asyncio.create_task(self._dashboard.broadcast({"type": "live_screen", "data": s}))
+                        )
+                    )
+                except Exception:
+                    pass
+
+        unsub_frame = mgr.subscribe_frames(_on_frame)
+        unsub_state = mgr.subscribe_state(_on_state)
+        try:
+            while not self._shutting_down:
+                await asyncio.sleep(0.5)
+        finally:
+            unsub_frame()
+            unsub_state()
 
     def _enqueue_realtime_audio(self, payload: dict) -> None:
         out_q = self.out_queue
@@ -1981,8 +2240,8 @@ class BlackCyberAILive:
                     det.feed(indata)
                 return
 
-            # ── Mute / Phone / Push-to-talk gate ─────────────────────────────
-            if self.ui.muted or self._phone_active or (self._ptt_enabled and not self._ptt_held):
+            # ── Mute / Phone / Call / Push-to-talk gate ──────────────────────
+            if self.ui.muted or self._phone_active or self._call_exclusive or (self._ptt_enabled and not self._ptt_held):
                 barge_run = 0
                 barge_preroll.clear()
                 return
@@ -2141,6 +2400,32 @@ class BlackCyberAILive:
             self._vision_busy = False
         return True
 
+    def _schedule_go_away_reconnect(self, delay: float = 0.0) -> None:
+        """Schedule a context-preserving reconnect before Gemini closes the socket with 1008."""
+        if self._shutting_down:
+            return
+        prior = getattr(self, "_go_away_task", None)
+        if prior is not None and not prior.done():
+            prior.cancel()
+        if delay <= 0.0:
+            self._go_away_task = None
+            self.request_reconnect(keep_context=True, reason="session refresh")
+            return
+        loop = getattr(self, "_loop", None)
+        if loop is None or not loop.is_running():
+            self.request_reconnect(keep_context=True, reason="session refresh")
+            return
+
+        async def _delayed():
+            try:
+                await asyncio.sleep(delay)
+                if not self._shutting_down and self._go_away_pending:
+                    self.request_reconnect(keep_context=True, reason="session refresh")
+            except asyncio.CancelledError:
+                pass
+
+        self._go_away_task = asyncio.create_task(_delayed())
+
     async def _receive_audio(self):
         print("[BCAI] 👂 Recv started")
         out_buf, in_buf = [], []
@@ -2170,6 +2455,21 @@ class BlackCyberAILive:
                             if self._resume_handle is None:
                                 print("[BCAI] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
+
+                    # ── Proactive GoAway rotation ────────────────────────────
+                    # Gemini sends GoAway before the session duration limit so the
+                    # client can rotate cleanly using the resumption handle instead
+                    # of getting dropped with 1008 policy violation.
+                    _go_away = getattr(response, "go_away", None)
+                    if _go_away is not None and not self._go_away_pending:
+                        self._go_away_pending = True
+                        _left = _parse_go_away_seconds(getattr(_go_away, "time_left", None))
+                        print(f"[BCAI] ⏳ Server GoAway received (time_left={_left}s) — scheduling clean refresh")
+                        if not self._turn_active and not self._tool_active:
+                            self._schedule_go_away_reconnect(delay=0.0)
+                        else:
+                            _deadline = max(0.5, min((_left - 2.0) if _left is not None else 12.0, 15.0))
+                            self._schedule_go_away_reconnect(delay=_deadline)
 
                     if response.data:
                         if self._interrupted:
@@ -2214,7 +2514,11 @@ class BlackCyberAILive:
                                             "ts": datetime.now().isoformat(),
                                         }))
                                 in_buf = []
+                                if self._go_away_pending and not self._tool_active:
+                                    self._schedule_go_away_reconnect(delay=0.0)
                                 continue
+                            if self._go_away_pending and not self._tool_active:
+                                self._schedule_go_away_reconnect(delay=0.0)
 
                         if sc.output_transcription and sc.output_transcription.text:
                             if not self._interrupted:
@@ -2260,6 +2564,13 @@ class BlackCyberAILive:
                                         "text": full_in,
                                         "ts": datetime.now().isoformat(),
                                     }))
+                                    if getattr(self, "_whatsapp_call", None) is not None and self._whatsapp_call.snapshot.assistant_active:
+                                        asyncio.create_task(self._dashboard.broadcast({
+                                            "type": "whatsapp_call_transcript",
+                                            "speaker": "caller" if self._call_exclusive else "user",
+                                            "text": full_in,
+                                            "ts": datetime.now().isoformat(),
+                                        }))
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
@@ -2279,6 +2590,13 @@ class BlackCyberAILive:
                                         "text": full_out,
                                         "ts": datetime.now().isoformat(),
                                     }))
+                                    if getattr(self, "_whatsapp_call", None) is not None and self._whatsapp_call.snapshot.assistant_active:
+                                        asyncio.create_task(self._dashboard.broadcast({
+                                            "type": "whatsapp_call_transcript",
+                                            "speaker": "assistant",
+                                            "text": full_out,
+                                            "ts": datetime.now().isoformat(),
+                                        }))
                             out_buf = []
 
                             if self._vision_close_pending:
@@ -2290,17 +2608,26 @@ class BlackCyberAILive:
                                     self.ui.stop_camera_stream()
                                 self._keep_task(asyncio.create_task(_cam_close()))
 
+                            if self._go_away_pending and not self._tool_active:
+                                self._schedule_go_away_reconnect(delay=0.0)
+
                     if response.tool_call:
                         self._turn_active = True
-                        fn_responses = []
-                        for fc in response.tool_call.function_calls:
-                            print(f"[BCAI] 📞 {fc.name}")
-                            fr = await self._execute_tool(fc)
-                            fn_responses.append(fr)
-                        await self.session.send_tool_response(
-                            function_responses=fn_responses
-                        )
-                        await self._flush_pending_vision()
+                        self._tool_active = True
+                        try:
+                            fn_responses = []
+                            for fc in response.tool_call.function_calls:
+                                print(f"[BCAI] 📞 {fc.name}")
+                                fr = await self._execute_tool(fc)
+                                fn_responses.append(fr)
+                            await self.session.send_tool_response(
+                                function_responses=fn_responses
+                            )
+                            await self._flush_pending_vision()
+                        finally:
+                            self._tool_active = False
+                            if self._go_away_pending and not self._turn_active:
+                                self._schedule_go_away_reconnect(delay=0.0)
         except Exception as e:
             print(f"[BCAI] ❌ Recv: {e}")
             traceback.print_exc()
@@ -2439,18 +2766,35 @@ class BlackCyberAILive:
                         self._out_level = max(f[0] for f in frames)
                         self._echo.note_output(pcm, RECEIVE_SAMPLE_RATE,
                                                self._out_level)
+                        self._call_echo.note_output(pcm, RECEIVE_SAMPLE_RATE,
+                                                    self._out_level)
                     else:
                         lvl = _pcm_level(pcm)
                         self.ui.set_audio_level(lvl)
                         self._out_level = lvl
                         self._echo.note_output(pcm, RECEIVE_SAMPLE_RATE, lvl)
+                        self._call_echo.note_output(pcm, RECEIVE_SAMPLE_RATE, lvl)
                 except Exception:
                     pass
 
                 try:
                     if self._interrupted or self._interrupt_seq != seq:
                         continue
-                    await asyncio.to_thread(_write_interruptible, bytes(batch), seq)
+                    raw_batch = bytes(batch)
+                    skip_main_speaker = False
+                    wc = getattr(self, "_whatsapp_call", None)
+                    if wc is not None:
+                        snap = wc.snapshot
+                        if snap.assistant_active and snap.mode in ("auto_responder", "screen_caller"):
+                            call_out_dev = (wc.config.get("call_output_device") or "").strip()
+                            if call_out_dev and wc.route_output_audio(raw_batch):
+                                if call_out_dev.lower() == (_spk_name or "").strip().lower():
+                                    skip_main_speaker = True
+                    if not skip_main_speaker:
+                        dash = getattr(self, "_dashboard", None)
+                        if dash is not None and dash.has_speaker_clients():
+                            dash.broadcast_speaker_pcm_threadsafe(raw_batch)
+                        await asyncio.to_thread(_write_interruptible, raw_batch, seq)
                 except (RuntimeError, asyncio.CancelledError):
                     break   # executor shutting down — exit cleanly
         except Exception as e:
@@ -2531,6 +2875,9 @@ class BlackCyberAILive:
         # Clear the turn-done event so we can wait for Phase 1 to finish
         if self._turn_done_event:
             self._turn_done_event.clear()
+        dash = getattr(self, "_dashboard", None)
+        if dash is not None and dash.has_speaker_clients():
+            dash.broadcast_speaker_control_threadsafe({"type": "interrupt"})
 
         await self.session.send_client_content(
             turns={"role": "user", "parts": [{"text": p1}]},
@@ -2772,6 +3119,101 @@ class BlackCyberAILive:
         self.ui.write_log("SYS: Phone connected via Remote Dashboard.")
         self.ui.notify_phone_connected()
 
+    # ── Real-time WhatsApp Call Relay ────────────────────────────────────────────
+
+    def _on_whatsapp_call_state(self, state: dict) -> None:
+        wc = getattr(self, "_whatsapp_call", None)
+        cfg = wc.config if wc is not None else {}
+        active = bool(state.get("assistant_active"))
+        mode = str(state.get("mode") or "copilot").lower()
+        capture_mic = bool(cfg.get("capture_mic_during_call", True))
+        self._call_exclusive = active and (mode in ("auto_responder", "screen_caller") or not capture_mic)
+        if active:
+            self._last_user_speech = time.monotonic()
+            if self._wake_enabled and not self._awake:
+                self.wake(reason="WhatsApp call assistance")
+        dash = getattr(self, "_dashboard", None)
+        if dash is not None:
+            dash._whatsapp_call_state = dict(state)
+            dash.broadcast_threadsafe({"type": "whatsapp_call_state", **state})
+
+    def _on_whatsapp_call_audio(self, pcm_bytes: bytes, level: float) -> None:
+        loop = getattr(self, "_loop", None)
+        q = getattr(self, "_call_audio_queue", None)
+        if loop is None or q is None or not loop.is_running():
+            return
+
+        def _put():
+            try:
+                q.put_nowait({"data": pcm_bytes, "mime_type": "audio/pcm", "level": level})
+            except asyncio.QueueFull:
+                pass
+
+        try:
+            loop.call_soon_threadsafe(_put)
+        except Exception:
+            pass
+
+    def _on_whatsapp_call_prompt(self, prompt: str) -> None:
+        if not prompt:
+            return
+        if self._wake_enabled and not self._awake:
+            self.wake(reason="incoming WhatsApp call")
+        self.plugin_say(prompt)
+
+    async def _relay_call_audio(self) -> None:
+        """Forward live WhatsApp loopback PCM audio into Gemini Live / PipelineEngine."""
+        while True:
+            q = getattr(self, "_call_audio_queue", None)
+            if q is None:
+                await asyncio.sleep(0.2)
+                continue
+            try:
+                chunk = await asyncio.wait_for(q.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+
+            wc = getattr(self, "_whatsapp_call", None)
+            if wc is None or not wc.snapshot.assistant_active or self.ui.muted:
+                continue
+
+            pcm_bytes = chunk.get("data") or b""
+            if not pcm_bytes:
+                continue
+            lvl = float(chunk.get("level") or 0.0)
+            arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+
+            with self._speaking_lock:
+                bcai_speaking = self._is_speaking
+
+            # Filter out our own speaker output on WASAPI loopback unless main
+            # speakers were suppressed in favor of a separate call output device.
+            main_suppressed = (
+                bool((wc.config.get("call_output_device") or "").strip())
+                and wc.snapshot.mode in ("auto_responder", "screen_caller")
+                and (wc.config.get("call_output_device") or "").strip().lower() == (get_output_device() or "").strip().lower()
+            )
+            if not main_suppressed and (bcai_speaking or self._tail_active()):
+                try:
+                    if not self._call_echo.is_user_speech(arr, SEND_SAMPLE_RATE, lvl):
+                        continue
+                except Exception:
+                    continue
+            elif not (bcai_speaking or self._tail_active()) and self._call_echo._hist:
+                self._call_echo.reset()
+
+            out_q = self.out_queue
+            if out_q is not None:
+                try:
+                    out_q.put_nowait({"data": pcm_bytes, "mime_type": "audio/pcm"})
+                except asyncio.QueueFull:
+                    pass
+                if self._call_exclusive:
+                    try:
+                        self.ui.set_audio_level(lvl)
+                    except Exception:
+                        pass
+
     # ── dashboard command relay ─────────────────────────────────────────────
 
     async def _process_dashboard_commands(self) -> None:
@@ -2792,6 +3234,7 @@ class BlackCyberAILive:
                     # has no desktop WAKE button — so it wakes Black Cyber AI if asleep.
                     if self._wake_enabled and not self._awake:
                         self.wake(reason="remote command")
+                    self._last_user_speech = time.monotonic()
                     await self.session.send_client_content(
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
@@ -2824,6 +3267,19 @@ class BlackCyberAILive:
         orig_set_audio = self.ui.set_audio_level
         orig_write_log = self.ui.write_log
         orig_show_content = self.ui.show_content
+        orig_show_confirm = self.ui.show_confirm
+        orig_hide_confirm = self.ui.hide_confirm
+        orig_show_code_job = self.ui.show_code_job
+        orig_show_review = self.ui.show_review
+        orig_show_quiz = self.ui.show_quiz
+        orig_hide_quiz = self.ui.hide_quiz
+        orig_show_cam = self.ui.show_camera_frame
+        orig_start_cam = self.ui.start_camera_stream
+        orig_stop_cam = self.ui.stop_camera_stream
+        orig_show_image = self.ui.show_image
+        orig_show_video = self.ui.show_video
+        orig_stop_video = self.ui.stop_video
+        last_cam_ts = [0.0]
 
         def _norm_state(raw: str) -> str:
             s = str(raw or "IDLE").strip().upper()
@@ -2871,10 +3327,122 @@ class BlackCyberAILive:
                 "text": str(body or "")[:4000],
             })
 
+        def _show_confirm_proxy(title: str, detail: str):
+            payload = {
+                "id": f"cfm-{int(time.time() * 1000)}",
+                "title": str(title or "Confirm Action"),
+                "detail": str(detail or ""),
+            }
+            dash._confirm_state = payload
+            orig_show_confirm(title, detail)
+            dash.broadcast_threadsafe({"type": "confirm_request", **payload})
+
+        def _hide_confirm_proxy():
+            dash._confirm_state = None
+            orig_hide_confirm()
+            dash.broadcast_threadsafe({"type": "confirm_hide"})
+
+        def _show_code_job_proxy(job: dict):
+            orig_show_code_job(job)
+            dash.broadcast_threadsafe({"type": "code_job", "job": job})
+
+        def _show_review_proxy(title: str, summary: str, findings, unclear=None):
+            orig_show_review(title, summary, findings, unclear)
+            dash.broadcast_threadsafe({
+                "type": "review",
+                "title": str(title or ""),
+                "summary": str(summary or ""),
+                "findings": list(findings or []),
+                "unclear": list(unclear or []),
+            })
+
+        def _show_quiz_proxy(topic: str, questions, grade=None):
+            qs = list(questions or [])
+            dash._quiz_state = {"topic": str(topic or ""), "questions": qs, "grader": grade}
+            orig_show_quiz(topic, qs, grade)
+            dash.broadcast_threadsafe({
+                "type": "quiz",
+                "topic": str(topic or ""),
+                "questions": qs,
+            })
+
+        def _hide_quiz_proxy():
+            dash._quiz_state = None
+            orig_hide_quiz()
+            dash.broadcast_threadsafe({"type": "quiz_hide"})
+
+        def _start_cam_proxy():
+            orig_start_cam()
+            dash.broadcast_threadsafe({"type": "camera_state", "active": True})
+
+        def _stop_cam_proxy():
+            orig_stop_cam()
+            dash.broadcast_threadsafe({"type": "camera_state", "active": False})
+
+        def _show_cam_proxy(img_bytes: bytes):
+            orig_show_cam(img_bytes)
+            now = time.monotonic()
+            if img_bytes and (now - last_cam_ts[0]) >= 0.08:
+                last_cam_ts[0] = now
+                import base64
+                b64 = base64.b64encode(img_bytes).decode("ascii")
+                dash.broadcast_threadsafe({
+                    "type": "camera_frame",
+                    "data": f"data:image/jpeg;base64,{b64}",
+                })
+
+        def _show_image_proxy(path: str, title: str = ""):
+            orig_show_image(path, title)
+            url = str(path or "")
+            p = Path(url)
+            if p.is_file():
+                mid = dash.register_media_file(str(p))
+                url = f"/api/media/local/{mid}"
+            dash.broadcast_threadsafe({
+                "type": "media_show",
+                "kind": "image",
+                "url": url,
+                "title": str(title or p.name),
+            })
+
+        def _show_video_proxy(source: str, title: str = "", muted: bool = True, audio_source: str = ""):
+            orig_show_video(source, title, muted, audio_source)
+            dash.broadcast_threadsafe({
+                "type": "media_show",
+                "kind": "video",
+                "title": str(title or "Video"),
+                "muted": bool(muted),
+                "native": True,
+            })
+
+        def _stop_video_proxy():
+            orig_stop_video()
+            dash.broadcast_threadsafe({"type": "media_hide"})
+
         self.ui.set_state = _set_state_proxy
         self.ui.set_audio_level = _set_audio_proxy
         self.ui.write_log = _write_log_proxy
         self.ui.show_content = _show_content_proxy
+        self.ui.show_confirm = _show_confirm_proxy
+        self.ui.hide_confirm = _hide_confirm_proxy
+        self.ui.show_code_job = _show_code_job_proxy
+        self.ui.show_review = _show_review_proxy
+        self.ui.show_quiz = _show_quiz_proxy
+        self.ui.hide_quiz = _hide_quiz_proxy
+        self.ui.start_camera_stream = _start_cam_proxy
+        self.ui.stop_camera_stream = _stop_cam_proxy
+        self.ui.show_camera_frame = _show_cam_proxy
+        self.ui.show_image = _show_image_proxy
+        self.ui.show_video = _show_video_proxy
+        self.ui.stop_video = _stop_video_proxy
+
+        # Bind offscreen HoloAvatar frame streaming if desktop host supports it.
+        win = getattr(self.ui, "_win", None)
+        if win is not None and hasattr(win, "bind_dashboard_server"):
+            try:
+                win.bind_dashboard_server(dash)
+            except Exception:
+                pass
 
     # ── main loop ───────────────────────────────────────────────────────────
 
@@ -3032,7 +3600,14 @@ class BlackCyberAILive:
             self._dashboard = DashboardServer()
             self._dashboard.attach_backend(self, self._loop)
             self._dashboard.set_connect_callback(self._on_phone_connected)
+            if getattr(self, "_whatsapp_call", None) is not None:
+                self._dashboard._whatsapp_call_state = self._whatsapp_call.snapshot.to_dict()
             self._wire_web_telemetry_hooks()
+            confirm_gate.bind(
+                show = self.ui.show_confirm,
+                hide = self.ui.hide_confirm,
+                log  = self.ui.write_log,
+            )
             self._dashboard_task = self._keep_task(asyncio.create_task(self._dashboard.serve()))
             # Runs for the whole lifetime, not just inside an active session
             self._keep_task(asyncio.create_task(self._process_dashboard_commands()))
@@ -3043,9 +3618,19 @@ class BlackCyberAILive:
             print(f"[Dashboard] Disabled: {e}")
             self._dashboard = None
 
+        _tg_watch_task = None
         try:
+            if getattr(self, "_whatsapp_call", None) is not None:
+                self._whatsapp_call.start_monitor()
+            _tg_watch_task = asyncio.create_task(_telegram_monitor_watcher(self))
             await self._session_loop()
         finally:
+            if _tg_watch_task is not None and not _tg_watch_task.done():
+                _tg_watch_task.cancel()
+                try:
+                    await _tg_watch_task
+                except BaseException:
+                    pass
             await self._shutdown_async()
 
     async def _session_loop(self):
@@ -3113,6 +3698,7 @@ class BlackCyberAILive:
                     self.session          = session
                     self.audio_in_queue   = asyncio.Queue()
                     self.out_queue        = asyncio.Queue(maxsize=200)
+                    self._call_audio_queue = asyncio.Queue(maxsize=200)
                     self._turn_done_event = asyncio.Event()
                     self._rx_deadline     = None
 
@@ -3124,6 +3710,11 @@ class BlackCyberAILive:
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
                     self._turn_active          = False
+                    self._tool_active          = False
+                    self._go_away_pending      = False
+                    if getattr(self, "_go_away_task", None) is not None and not self._go_away_task.done():
+                        self._go_away_task.cancel()
+                    self._go_away_task         = None
 
                     print("[BCAI] Connected.")
                     if _resumed_with:
@@ -3189,6 +3780,7 @@ class BlackCyberAILive:
                     tg.create_task(self._watch_reconnect())
                     tg.create_task(self._watch_stall())
                     tg.create_task(self._send_realtime())
+                    tg.create_task(self._stream_live_screen())
                     tg.create_task(self._listen_audio())
                     tg.create_task(self._receive_audio())
                     tg.create_task(self._play_audio())
@@ -3200,6 +3792,8 @@ class BlackCyberAILive:
                     tg.create_task(self._run_sleep_watch())
                     if self._dashboard:
                         tg.create_task(self._relay_phone_audio())
+                    if getattr(self, "_whatsapp_call", None) is not None:
+                        tg.create_task(self._relay_call_audio())
 
                     # Bring a local engine's speech model up before anybody
                     # speaks. Measured: without it the FIRST sentence waits 8.9
@@ -3341,17 +3935,31 @@ class BlackCyberAILive:
                     self._conn_backoff = 3
             finally:
                 self.session = None
+                self._go_away_pending = False
+                if getattr(self, "_go_away_task", None) is not None and not self._go_away_task.done():
+                    self._go_away_task.cancel()
+                self._go_away_task = None
                 # Only save if there was a real conversation (≥3 turns)
                 if len(self._session_log) >= 3:
                     self._keep_task(asyncio.create_task(self._save_session_summary()))
 
             self.set_speaking(False)
-            self.ui.set_state("SLEEPING")
+            _ui_state, _dash_state = _disconnect_ui_state(
+                shutting_down=bool(self._shutting_down),
+                wake_enabled=bool(getattr(self, "_wake_enabled", False)),
+                awake=bool(getattr(self, "_awake", True)),
+            )
+            self.ui.set_state(_ui_state)
 
             if self._dashboard:
-                await self._dashboard.broadcast({"type": "status", "state": "sleeping"})
+                await self._dashboard.broadcast({"type": "status", "state": _dash_state})
 
             if self._shutting_down:
+                try:
+                    from core import live_screen as _live_screen
+                    _live_screen.get_manager().stop_sharing(reason="app_shutdown")
+                except Exception:
+                    pass
                 break
 
             delay = getattr(self, "_conn_backoff", 3)
@@ -3514,6 +4122,9 @@ class HeadlessBackendUI:
     def stop_camera_stream(self) -> None:
         pass
 
+    def update_live_screen_state(self, state: dict) -> None:
+        pass
+
     def notify_phone_connected(self) -> None:
         print("[Dashboard] Web/remote client authenticated.")
 
@@ -3543,8 +4154,71 @@ def _run_headless():
             print(f"[BCAI] finish: {e!r}")
 
 
+async def _telegram_monitor_watcher(live) -> None:
+    """Surfaces alerts from the independent 24/7 Telegram monitor into Black Cyber AI
+    without stopping the external service when Black Cyber AI exits.
+    """
+    from core.telegram.ipc import TelegramIPCClient, TelegramServiceUnavailable
+    from core.telegram.security import SecretStore, get_data_dir
+    from core.telegram.startup import start_service_process
+    from memory.config_manager import get_telegram_monitor_config
+
+    data_dir = get_data_dir()
+    ipc = TelegramIPCClient(data_dir)
+    secrets = SecretStore(data_dir)
+    cfg = get_telegram_monitor_config()
+    creds = secrets.get_credentials()
+    has_creds = bool(creds.get("api_id") and creds.get("api_hash"))
+    has_session = bool(creds.get("session_string"))
+
+    if bool(cfg.get("auto_start", True)) and (
+        has_session
+        or has_creds
+        or (cfg.get("txt_folder") and cfg.get("txt_filename"))
+        or (cfg.get("github_txt_folder") and cfg.get("github_txt_filename"))
+        or (cfg.get("gdrive_txt_folder") and cfg.get("gdrive_txt_filename"))
+    ):
+        if not await asyncio.to_thread(ipc.is_running):
+            try:
+                res = await asyncio.to_thread(start_service_process, data_dir, 6.0)
+                if res.get("ok"):
+                    live.ui.write_log("SYS: Independent Telegram 24/7 monitor service active.")
+            except Exception as exc:
+                print(f"[Telegram] Watcher auto-start skipped: {exc}")
+
+    while True:
+        try:
+            if await asyncio.to_thread(lambda: ipc.read_runtime() is not None):
+                alerts = await asyncio.to_thread(ipc.get_alerts, True, 10)
+                for alert in alerts:
+                    code = str(alert.get("code") or "ALERT")
+                    level = str(alert.get("level") or "warning").upper()
+                    msg = str(alert.get("message") or "").strip()
+                    if msg:
+                        live.ui.write_log(f"SYS: [TELEGRAM {level}] {code}: {msg}")
+                    if getattr(live, "_dashboard", None) is not None:
+                        try:
+                            await live._dashboard.broadcast({
+                                "type": "telegram_alert",
+                                "alert": alert,
+                            })
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            raise
+        except TelegramServiceUnavailable:
+            pass
+        except Exception as exc:
+            print(f"[Telegram] Watcher error: {exc}")
+        await asyncio.sleep(20)
+
+
 def main():
     os.chdir(_APP_DIR)
+
+    if "--telegram-service" in sys.argv:
+        from core.telegram.service import run_service_main
+        raise SystemExit(run_service_main())
 
     if "--headless" in sys.argv or "--web-only" in sys.argv:
         _run_headless()

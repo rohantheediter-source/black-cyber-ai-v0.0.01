@@ -1903,3 +1903,1612 @@ class RemoteKeyOverlay(QWidget):
         self.closed.emit()
 
 
+class TelegramMonitorOverlay(_HudOverlay):
+    """Configuration & control panel for Black Cyber AI's independent 24/7
+    Telegram intelligence monitor (service lifecycle, Windows startup, user
+    session authentication, separate GitHub & Google Drive TXT destinations,
+    and full historical backfill scan dashboard).
+    """
+
+    closed = pyqtSignal()
+    _state_loaded = pyqtSignal(dict)
+    _op_finished = pyqtSignal(dict)
+    _OW = 590
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        import threading
+        from PyQt6.QtCore import QTimer
+        from PyQt6.QtWidgets import QFileDialog, QFrame, QLineEdit, QProgressBar, QScrollArea
+
+        self._threading = threading
+        self._QFileDialog = QFileDialog
+        self._busy = False
+
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            TelegramMonitorOverlay {{
+                background: rgba(10, 4, 0, 246);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 6px;
+            }}
+        """)
+        self.setFixedWidth(self._OW)
+        self.setMaximumHeight(680)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(8)
+
+        # Header
+        hdr = QHBoxLayout()
+        title = QLabel("📡  TELEGRAM 24/7 MONITOR")
+        title.setFont(hud_font(11, QFont.Weight.Bold))
+        title.setStyleSheet(f"color: {C.ACC}; background: transparent;")
+        hdr.addWidget(title)
+        hdr.addStretch()
+
+        btn_close = QPushButton("✕")
+        btn_close.setFixedSize(26, 26)
+        btn_close.setFont(hud_font(10, QFont.Weight.Bold))
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; border-radius: 3px; }}"
+            f"QPushButton:hover {{ color: {C.TEXT}; border-color: {C.ACC}; }}"
+        )
+        btn_close.clicked.connect(self._do_close)
+        hdr.addWidget(btn_close)
+        root.addLayout(hdr)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body_w = QWidget()
+        body_w.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(body_w)
+        lay.setContentsMargins(2, 2, 6, 2)
+        lay.setSpacing(10)
+
+        def _sec_hdr(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setFont(hud_font(9, QFont.Weight.Bold))
+            lbl.setStyleSheet(f"color: {C.ACC}; background: transparent;")
+            return lbl
+
+        def _hint(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setWordWrap(True)
+            lbl.setFont(hud_font(8))
+            lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            return lbl
+
+        def _input(placeholder: str = "", password: bool = False) -> QLineEdit:
+            ed = QLineEdit()
+            ed.setPlaceholderText(placeholder)
+            if password:
+                ed.setEchoMode(QLineEdit.EchoMode.Password)
+            ed.setFixedHeight(28)
+            ed.setFont(hud_font(9))
+            ed.setStyleSheet(
+                f"QLineEdit {{ background: rgba(25, 10, 0, 210); color: {C.TEXT}; "
+                f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 6px; }}"
+                f"QLineEdit:focus {{ border-color: {C.ACC}; }}"
+            )
+            return ed
+
+        def _btn(label: str, accent: bool = False) -> QPushButton:
+            b = QPushButton(label)
+            b.setFixedHeight(28)
+            b.setFont(hud_font(8, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            col = C.ACC if accent else C.TEXT
+            brd = C.ACC if accent else C.BORDER
+            b.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {col}; border: 1px solid {brd}; border-radius: 3px; padding: 0 8px; }}"
+                f"QPushButton:hover {{ background: rgba(255, 107, 0, 35); border-color: {C.ACC}; }}"
+                f"QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"
+            )
+            return b
+
+        def _card_label(initial: str) -> QLabel:
+            lbl = QLabel(initial)
+            lbl.setWordWrap(True)
+            lbl.setFont(hud_font(8))
+            lbl.setStyleSheet(
+                f"color: {C.TEXT_MED}; background: rgba(255, 107, 0, 12); "
+                f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 8px;"
+            )
+            return lbl
+
+        # 1. Service & Startup Status
+        lay.addWidget(_sec_hdr("BACKGROUND SERVICE & WINDOWS STARTUP"))
+        self._status_lbl = _card_label("Loading independent service status...")
+        lay.addWidget(self._status_lbl)
+
+        svc_row = QHBoxLayout(); svc_row.setSpacing(6)
+        self._btn_start = _btn("START SERVICE", accent=True)
+        self._btn_stop = _btn("STOP SERVICE")
+        self._btn_startup = _btn("ENABLE STARTUP")
+        self._btn_refresh = _btn("REFRESH")
+        self._btn_start.clicked.connect(lambda: self._run_op("start"))
+        self._btn_stop.clicked.connect(lambda: self._run_op("stop"))
+        self._btn_startup.clicked.connect(self._toggle_startup)
+        self._btn_refresh.clicked.connect(self._refresh)
+        svc_row.addWidget(self._btn_start)
+        svc_row.addWidget(self._btn_stop)
+        svc_row.addWidget(self._btn_startup)
+        svc_row.addWidget(self._btn_refresh)
+        lay.addLayout(svc_row)
+
+        # 2A. GitHub Links TXT Destination
+        lay.addWidget(_sec_hdr("GITHUB LINKS TXT DESTINATION"))
+        lay.addWidget(_hint(
+            "Saves only GitHub repository, Gist, and legitimate GitHub subdomain URLs. "
+            "Preserves pre-existing file contents; zero sender info."
+        ))
+
+        gh_folder_row = QHBoxLayout(); gh_folder_row.setSpacing(6)
+        self._github_folder = _input("Select GitHub links folder...")
+        self._btn_browse_github = _btn("BROWSE FOLDER")
+        self._btn_browse_github.clicked.connect(lambda: self._browse_folder(self._github_folder, "Select Folder for GitHub Links TXT"))
+        gh_folder_row.addWidget(self._github_folder, 1)
+        gh_folder_row.addWidget(self._btn_browse_github)
+        lay.addLayout(gh_folder_row)
+
+        gh_file_row = QHBoxLayout(); gh_file_row.setSpacing(6)
+        self._github_filename = _input("GitHub .txt filename (user-defined)")
+        self._btn_save_github = _btn("SAVE DESTINATION", accent=True)
+        self._btn_save_github.clicked.connect(lambda: self._save_category_destination("github", self._github_folder, self._github_filename))
+        gh_file_row.addWidget(self._github_filename, 1)
+        gh_file_row.addWidget(self._btn_save_github)
+        lay.addLayout(gh_file_row)
+
+        self._github_info_lbl = _hint("GitHub TXT: (not configured)   |   Saved Links: 0")
+        lay.addWidget(self._github_info_lbl)
+
+        # 2B. Google Drive Links TXT Destination
+        lay.addWidget(_sec_hdr("GOOGLE DRIVE LINKS TXT DESTINATION"))
+        lay.addWidget(_hint(
+            "Saves only Google Drive files, folders, Docs, Sheets, and Slides URLs. "
+            "Never mixes with GitHub or unrelated links."
+        ))
+
+        gd_folder_row = QHBoxLayout(); gd_folder_row.setSpacing(6)
+        self._gdrive_folder = _input("Select Google Drive links folder...")
+        self._btn_browse_gdrive = _btn("BROWSE FOLDER")
+        self._btn_browse_gdrive.clicked.connect(lambda: self._browse_folder(self._gdrive_folder, "Select Folder for Google Drive Links TXT"))
+        gd_folder_row.addWidget(self._gdrive_folder, 1)
+        gd_folder_row.addWidget(self._btn_browse_gdrive)
+        lay.addLayout(gd_folder_row)
+
+        gd_file_row = QHBoxLayout(); gd_file_row.setSpacing(6)
+        self._gdrive_filename = _input("Google Drive .txt filename (user-defined)")
+        self._btn_save_gdrive = _btn("SAVE DESTINATION", accent=True)
+        self._btn_save_gdrive.clicked.connect(lambda: self._save_category_destination("google_drive", self._gdrive_folder, self._gdrive_filename))
+        gd_file_row.addWidget(self._gdrive_filename, 1)
+        gd_file_row.addWidget(self._btn_save_gdrive)
+        lay.addLayout(gd_file_row)
+
+        self._gdrive_info_lbl = _hint("Google Drive TXT: (not configured)   |   Saved Links: 0")
+        lay.addWidget(self._gdrive_info_lbl)
+
+        # Backwards-compatible attribute aliases for general inspection
+        self._txt_folder = self._github_folder
+        self._txt_filename = self._github_filename
+
+        # 3. Full Historical Telegram Link Scanner & Dashboard
+        lay.addWidget(_sec_hdr("FULL HISTORICAL TELEGRAM SCAN"))
+        lay.addWidget(_hint(
+            "Backfills older messages across every accessible chat, group, and channel without "
+            "stopping live monitoring or duplicating existing links."
+        ))
+
+        self._scan_bar = QProgressBar()
+        self._scan_bar.setRange(0, 100)
+        self._scan_bar.setValue(0)
+        self._scan_bar.setTextVisible(True)
+        self._scan_bar.setFixedHeight(16)
+        self._scan_bar.setFont(hud_font(8, QFont.Weight.Bold))
+        self._scan_bar.setStyleSheet(
+            f"QProgressBar {{ background: rgba(25, 10, 0, 210); color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 3px; text-align: center; }}"
+            f"QProgressBar::chunk {{ background: {C.ACC}; }}"
+        )
+        lay.addWidget(self._scan_bar)
+
+        self._scan_stats_lbl = _card_label(
+            "Scan Status: idle   |   Chats: 0 / 0\n"
+            "Messages Scanned: 0   |   Duplicates Skipped: 0\n"
+            "GitHub Found: 0   |   Google Drive Found: 0\n"
+            "Current Chat: -"
+        )
+        lay.addWidget(self._scan_stats_lbl)
+
+        scan_row = QHBoxLayout(); scan_row.setSpacing(6)
+        self._btn_scan_all = _btn("SCAN ALL HISTORICAL LINKS", accent=True)
+        self._btn_scan_pause = _btn("PAUSE")
+        self._btn_scan_resume = _btn("RESUME")
+        self._btn_scan_all.clicked.connect(lambda: self._run_op("scan_start"))
+        self._btn_scan_pause.clicked.connect(lambda: self._run_op("scan_pause"))
+        self._btn_scan_resume.clicked.connect(lambda: self._run_op("scan_resume"))
+        scan_row.addWidget(self._btn_scan_all, 2)
+        scan_row.addWidget(self._btn_scan_pause, 1)
+        scan_row.addWidget(self._btn_scan_resume, 1)
+        lay.addLayout(scan_row)
+
+        # 4. Official Telegram Session Auth (DPAPI encrypted)
+        lay.addWidget(_sec_hdr("TELEGRAM ACCOUNT SESSION (DPAPI ENCRYPTED)"))
+        lay.addWidget(_hint(
+            "Sign in with your own my.telegram.org API ID, API Hash, and phone number. "
+            "Credentials stay encrypted on this device; only accessible chats are monitored."
+        ))
+
+        cred_row = QHBoxLayout(); cred_row.setSpacing(6)
+        self._api_id = _input("API ID")
+        self._api_hash = _input("API Hash", password=True)
+        cred_row.addWidget(self._api_id, 1)
+        cred_row.addWidget(self._api_hash, 2)
+        lay.addLayout(cred_row)
+
+        phone_row = QHBoxLayout(); phone_row.setSpacing(6)
+        self._phone = _input("Phone (+countrycode...)")
+        self._btn_send_code = _btn("SEND CODE", accent=True)
+        self._btn_send_code.clicked.connect(self._send_code)
+        phone_row.addWidget(self._phone, 1)
+        phone_row.addWidget(self._btn_send_code)
+        lay.addLayout(phone_row)
+
+        code_row = QHBoxLayout(); code_row.setSpacing(6)
+        self._otp = _input("Verification code")
+        self._btn_verify_code = _btn("VERIFY CODE")
+        self._btn_verify_code.clicked.connect(self._verify_code)
+        self._tfa = _input("2FA password (if set)", password=True)
+        self._btn_verify_2fa = _btn("VERIFY 2FA")
+        self._btn_verify_2fa.clicked.connect(self._verify_2fa)
+        code_row.addWidget(self._otp, 1)
+        code_row.addWidget(self._btn_verify_code)
+        code_row.addWidget(self._tfa, 1)
+        code_row.addWidget(self._btn_verify_2fa)
+        lay.addLayout(code_row)
+
+        logout_row = QHBoxLayout(); logout_row.setSpacing(6)
+        logout_row.addStretch()
+        self._btn_logout = _btn("LOGOUT SESSION")
+        self._btn_logout.clicked.connect(lambda: self._run_op("logout"))
+        logout_row.addWidget(self._btn_logout)
+        lay.addLayout(logout_row)
+
+        scroll.setWidget(body_w)
+        root.addWidget(scroll, 1)
+
+        self._msg_lbl = QLabel("")
+        self._msg_lbl.setWordWrap(True)
+        self._msg_lbl.setFont(hud_font(8))
+        self._msg_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        root.addWidget(self._msg_lbl)
+
+        self._startup_installed = False
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(2000)
+        self._poll_timer.timeout.connect(self._refresh)
+
+        self._state_loaded.connect(self._apply_state)
+        self._op_finished.connect(self._on_op_done)
+        self._refresh()
+
+    def _do_close(self):
+        self._poll_timer.stop()
+        self.hide()
+        self.closed.emit()
+
+    def hideEvent(self, e):
+        self._poll_timer.stop()
+        super().hideEvent(e)
+
+    def _browse_folder(self, target_edit, caption: str):
+        start_dir = target_edit.text().strip() or ""
+        picked = self._QFileDialog.getExistingDirectory(self, caption, start_dir)
+        if picked:
+            target_edit.setText(picked)
+
+    def _set_busy(self, busy: bool, msg: str = "") -> None:
+        self._busy = busy
+        for b in (
+            self._btn_start, self._btn_stop, self._btn_startup, self._btn_refresh,
+            self._btn_save_github, self._btn_save_gdrive,
+            self._btn_scan_all, self._btn_scan_pause, self._btn_scan_resume,
+            self._btn_send_code, self._btn_verify_code,
+            self._btn_verify_2fa, self._btn_logout,
+        ):
+            b.setEnabled(not busy)
+        if msg:
+            self._msg_lbl.setText(msg)
+
+    def _refresh(self):
+        def _job():
+            from core.telegram.ipc import TelegramIPCClient
+            from core.telegram.security import SecretStore, get_data_dir
+            from core.telegram.startup import get_startup_status
+            from core.telegram.storage import TelegramIntelStore
+            from memory.config_manager import get_telegram_monitor_config
+
+            d = get_data_dir()
+            ipc = TelegramIPCClient(d)
+            startup = get_startup_status()
+            cfg = get_telegram_monitor_config()
+            creds = SecretStore(d).get_credentials()
+            running = False
+            health: dict = {}
+            alerts: list = []
+            hist_scan: dict = {}
+            try:
+                if ipc.is_running():
+                    running = True
+                    health = ipc.health()
+                    alerts = ipc.get_alerts(ack=False, limit=3)
+                    hist_scan = (health.get("status") or {}).get("historical_scan") or {}
+                else:
+                    hist_scan = TelegramIntelStore(d / "telegram_intel.db").get_historical_scan_state()
+            except Exception:
+                pass
+            self._state_loaded.emit({
+                "running": running,
+                "health": health,
+                "alerts": alerts,
+                "historical_scan": hist_scan,
+                "startup": startup,
+                "config": cfg,
+                "has_creds": bool(creds.get("api_id") and creds.get("api_hash")),
+                "has_session": bool(creds.get("session_string")),
+                "phone": creds.get("phone") or "",
+                "api_id": str(creds.get("api_id") or "") if creds.get("api_id") else "",
+            })
+
+        self._threading.Thread(target=_job, daemon=True).start()
+
+    def _apply_state(self, data: dict) -> None:
+        running = bool(data.get("running"))
+        health = data.get("health") or {}
+        st = health.get("status") or {}
+        startup = data.get("startup") or {}
+        cfg = data.get("config") or {}
+        alerts = data.get("alerts") or []
+        scan = st.get("historical_scan") or data.get("historical_scan") or {}
+
+        self._startup_installed = bool(startup.get("installed"))
+        self._btn_startup.setText(
+            "DISABLE STARTUP" if self._startup_installed else "ENABLE STARTUP"
+        )
+        self._btn_start.setEnabled((not self._busy) and (not running))
+        self._btn_stop.setEnabled((not self._busy) and running)
+
+        if not self._github_folder.hasFocus() and not self._github_folder.text().strip():
+            if cfg.get("github_txt_folder"):
+                self._github_folder.setText(str(cfg["github_txt_folder"]))
+        if not self._github_filename.hasFocus() and not self._github_filename.text().strip():
+            if cfg.get("github_txt_filename"):
+                self._github_filename.setText(str(cfg["github_txt_filename"]))
+        if not self._gdrive_folder.hasFocus() and not self._gdrive_folder.text().strip():
+            if cfg.get("gdrive_txt_folder"):
+                self._gdrive_folder.setText(str(cfg["gdrive_txt_folder"]))
+        if not self._gdrive_filename.hasFocus() and not self._gdrive_filename.text().strip():
+            if cfg.get("gdrive_txt_filename"):
+                self._gdrive_filename.setText(str(cfg["gdrive_txt_filename"]))
+        if not self._api_id.hasFocus() and not self._api_id.text().strip() and data.get("api_id"):
+            self._api_id.setText(str(data["api_id"]))
+        if not self._phone.hasFocus() and not self._phone.text().strip() and data.get("phone"):
+            self._phone.setText(str(data["phone"]))
+
+        auth_state = st.get("auth_state") or ("authorized (cached)" if data.get("has_session") else "unconfigured")
+        conn_state = st.get("connection_state") or ("running" if running else "stopped")
+        stats = st.get("stats") or {}
+        user = st.get("user") or {}
+        uname = user.get("username") or user.get("first_name") or user.get("phone") or ""
+        from pathlib import Path
+
+        gh_path = st.get("github_txt_path") or (
+            str(Path(cfg["github_txt_folder"]) / cfg["github_txt_filename"])
+            if cfg.get("github_txt_folder") and cfg.get("github_txt_filename")
+            else "(not configured)"
+        )
+        gd_path = st.get("gdrive_txt_path") or (
+            str(Path(cfg["gdrive_txt_folder"]) / cfg["gdrive_txt_filename"])
+            if cfg.get("gdrive_txt_folder") and cfg.get("gdrive_txt_filename")
+            else "(not configured)"
+        )
+        gh_saved = int(st.get("github_saved_links", stats.get("github_exported_links", 0)) or 0)
+        gd_saved = int(st.get("gdrive_saved_links", stats.get("gdrive_exported_links", 0)) or 0)
+
+        self._github_info_lbl.setText(f"GitHub TXT: {gh_path}   |   Saved Links: {gh_saved}")
+        self._gdrive_info_lbl.setText(f"Google Drive TXT: {gd_path}   |   Saved Links: {gd_saved}")
+
+        lines = [
+            f"Service: {'RUNNING (PID ' + str(health.get('pid')) + ')' if running else 'STOPPED'}   |   Windows Startup: {'ENABLED' if self._startup_installed else 'DISABLED'}",
+            f"Auth: {auth_state}" + (f" (@{uname})" if uname else "") + f"   |   Connection: {conn_state}",
+            f"Indexed: {stats.get('indexed_messages', 0)} msgs   |   GitHub Saved: {gh_saved}   |   Google Drive Saved: {gd_saved}   |   Downloads: {stats.get('verified_downloads', 0)}",
+        ]
+        if st.get("last_error"):
+            lines.append(f"Last Error: {st['last_error']}")
+        elif alerts:
+            lines.append(f"Alert [{alerts[0].get('code')}]: {alerts[0].get('message')}")
+        self._status_lbl.setText("\n".join(lines))
+
+        # Historical scan dashboard update
+        s_status = str(scan.get("status") or "idle")
+        total_chats = int(scan.get("total_chats") or 0)
+        chats_scanned = int(scan.get("chats_scanned") or 0)
+        msgs_scanned = int(scan.get("messages_scanned") or 0)
+        gh_found = int(scan.get("github_links_found") or 0)
+        gd_found = int(scan.get("gdrive_links_found") or 0)
+        dups = int(scan.get("duplicate_links_skipped") or 0)
+        cur_chat = str(scan.get("current_chat_title") or "-")
+        pct = float(scan.get("progress_pct") or 0.0)
+
+        if s_status == "running" and total_chats == 0:
+            self._scan_bar.setRange(0, 0)
+        else:
+            self._scan_bar.setRange(0, 100)
+            self._scan_bar.setValue(int(round(pct)))
+
+        self._scan_stats_lbl.setText(
+            f"Scan Status: {s_status.upper()}   |   Chats: {chats_scanned} / {total_chats} ({pct}%)\n"
+            f"Messages Scanned: {msgs_scanned}   |   Duplicates Skipped: {dups}\n"
+            f"GitHub Found: {gh_found} (Saved: {gh_saved})   |   Google Drive Found: {gd_found} (Saved: {gd_saved})\n"
+            f"Current Chat: {cur_chat}"
+        )
+
+        self._btn_scan_all.setEnabled((not self._busy) and s_status != "running")
+        self._btn_scan_pause.setEnabled((not self._busy) and s_status == "running")
+        self._btn_scan_resume.setEnabled((not self._busy) and s_status == "paused")
+
+        if s_status == "running" and self.isVisible():
+            if not self._poll_timer.isActive():
+                self._poll_timer.start()
+        elif self._poll_timer.isActive():
+            self._poll_timer.stop()
+
+    def _on_op_done(self, res: dict) -> None:
+        self._set_busy(False)
+        msg = str(res.get("message") or res.get("error") or ("Done." if res.get("ok") else "Operation failed."))
+        self._msg_lbl.setStyleSheet(
+            f"color: {C.ACC if res.get('ok') else '#ff5555'}; background: transparent;"
+        )
+        self._msg_lbl.setText(msg)
+        self._refresh()
+
+    def _toggle_startup(self):
+        self._run_op("uninstall_startup" if self._startup_installed else "install_startup")
+
+    def _save_category_destination(self, category: str, folder_edit, file_edit):
+        folder = folder_edit.text().strip()
+        filename = file_edit.text().strip()
+        if not folder or not filename:
+            self._msg_lbl.setText(f"Enter both destination folder and .txt filename for {category} links.")
+            return
+        self._run_op("save_txt", {"category": category, "folder": folder, "filename": filename})
+
+    def _send_code(self):
+        api_id = self._api_id.text().strip()
+        api_hash = self._api_hash.text().strip()
+        phone = self._phone.text().strip()
+        if not api_id or not api_hash or not phone:
+            self._msg_lbl.setText("Enter API ID, API Hash, and Phone number first.")
+            return
+        self._run_op("auth_start", {"api_id": api_id, "api_hash": api_hash, "phone": phone})
+
+    def _verify_code(self):
+        code = self._otp.text().strip()
+        if not code:
+            self._msg_lbl.setText("Enter the verification code sent to your Telegram account.")
+            return
+        self._run_op("auth_code", {"code": code})
+
+    def _verify_2fa(self):
+        pwd = self._tfa.text()
+        if not pwd:
+            self._msg_lbl.setText("Enter your Telegram 2FA password.")
+            return
+        self._run_op("auth_2fa", {"password": pwd})
+
+    def _run_op(self, op: str, payload: dict | None = None):
+        self._set_busy(True, "Working...")
+        args = dict(payload or {})
+
+        def _job():
+            try:
+                from core.telegram.ipc import TelegramIPCClient
+                from core.telegram.security import SecretStore, get_data_dir
+                from core.telegram.service import configure_destination_persistent
+                from core.telegram.startup import (
+                    install_windows_startup,
+                    start_service_process,
+                    stop_service_process,
+                    uninstall_windows_startup,
+                )
+
+                d = get_data_dir()
+                ipc = TelegramIPCClient(d)
+
+                if op == "start":
+                    r = start_service_process(d)
+                    msg = f"Service running (PID {r.get('pid')})." if r.get("ok") else r.get("error")
+                    self._op_finished.emit({"ok": bool(r.get("ok")), "message": msg})
+                elif op == "stop":
+                    r = stop_service_process(d)
+                    msg = "Background service stopped." if r.get("ok") else r.get("error")
+                    self._op_finished.emit({"ok": bool(r.get("ok")), "message": msg})
+                elif op == "install_startup":
+                    r = install_windows_startup(d)
+                    msg = "Windows auto-start enabled for Telegram monitor." if r.get("ok") else (r.get("error") or "Failed enabling startup.")
+                    self._op_finished.emit({"ok": bool(r.get("ok")), "message": msg})
+                elif op == "uninstall_startup":
+                    r = uninstall_windows_startup()
+                    self._op_finished.emit({"ok": bool(r.get("ok")), "message": "Windows auto-start disabled."})
+                elif op == "save_txt":
+                    res = configure_destination_persistent(
+                        d,
+                        folder=args["folder"],
+                        filename=args["filename"],
+                        category=args.get("category", "general"),
+                    )
+                    self._op_finished.emit({
+                        "ok": bool(res.get("ok", True)),
+                        "message": f"{res.get('category', 'TXT')} destination saved: {res.get('txt_path')}",
+                    })
+                elif op == "scan_start":
+                    if not ipc.is_running():
+                        sr = start_service_process(d)
+                        if not sr.get("ok"):
+                            self._op_finished.emit({"ok": False, "error": sr.get("error")})
+                            return
+                    res = ipc.scan_start(force=bool(args.get("force", False)))
+                    msg = (
+                        res.get("message")
+                        or ("Historical scan started across accessible chats." if res.get("ok") else res.get("error"))
+                    )
+                    self._op_finished.emit({"ok": bool(res.get("ok")), "message": msg})
+                elif op == "scan_pause":
+                    res = ipc.scan_pause()
+                    self._op_finished.emit({
+                        "ok": bool(res.get("ok")),
+                        "message": "Historical scan paused cleanly." if res.get("ok") else res.get("error"),
+                    })
+                elif op == "scan_resume":
+                    if not ipc.is_running():
+                        sr = start_service_process(d)
+                        if not sr.get("ok"):
+                            self._op_finished.emit({"ok": False, "error": sr.get("error")})
+                            return
+                    res = ipc.scan_resume()
+                    self._op_finished.emit({
+                        "ok": bool(res.get("ok")),
+                        "message": res.get("message") or ("Historical scan resumed." if res.get("ok") else res.get("error")),
+                    })
+                elif op == "auth_start":
+                    if not ipc.is_running():
+                        sr = start_service_process(d)
+                        if not sr.get("ok"):
+                            self._op_finished.emit({"ok": False, "error": sr.get("error")})
+                            return
+                    res = ipc.auth_start(args["api_id"], args["api_hash"], args["phone"])
+                    self._op_finished.emit({
+                        "ok": bool(res.get("ok")),
+                        "message": f"Auth state: {res.get('auth_state')}" if res.get("ok") else res.get("error"),
+                    })
+                elif op == "auth_code":
+                    res = ipc.auth_verify_code(args["code"])
+                    self._op_finished.emit({
+                        "ok": bool(res.get("ok")),
+                        "message": f"Auth state: {res.get('auth_state')}" if res.get("ok") else res.get("error"),
+                    })
+                elif op == "auth_2fa":
+                    res = ipc.auth_verify_2fa(args["password"])
+                    self._op_finished.emit({
+                        "ok": bool(res.get("ok")),
+                        "message": f"Auth state: {res.get('auth_state')}" if res.get("ok") else res.get("error"),
+                    })
+                elif op == "logout":
+                    if ipc.is_running():
+                        res = ipc.auth_logout(clear_api_creds=False)
+                        self._op_finished.emit({"ok": bool(res.get("ok")), "message": "Telegram session logged out."})
+                    else:
+                        SecretStore(d).clear_session(clear_api_creds=False)
+                        self._op_finished.emit({"ok": True, "message": "Cached Telegram session cleared."})
+            except Exception as exc:
+                self._op_finished.emit({"ok": False, "error": str(exc)})
+
+        self._threading.Thread(target=_job, daemon=True).start()
+
+
+# =============================================================================
+#  Live Screen Sharing & AI Computer Control Panel
+# =============================================================================
+
+class LiveScreenOverlay(QWidget):
+    """Futuristic cyan/blue HUD control panel for Live Screen Sharing & AI Control."""
+
+    closed = pyqtSignal()
+    _state_sig = pyqtSignal(object)
+    _sources_sig = pyqtSignal(object)
+    _preview_sig = pyqtSignal(bytes)
+    _task_msg_sig = pyqtSignal(object)
+
+    def __init__(self, parent=None, *, player=None, ui_owner=None):
+        super().__init__(parent)
+        self._player = player or ui_owner
+        self._source_mode = "screen"
+        self._catalog: dict = {"screens": [], "windows": [], "tabs": []}
+        self._unsub_state = None
+        self._unsub_preview = None
+
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedSize(780, 620)
+        self.setStyleSheet(f"""
+            LiveScreenOverlay {{
+                background: rgba(0, 6, 10, 246);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 6px;
+            }}
+        """)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(8)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        title_lbl = QLabel("◈  LIVE SCREEN SHARING & AI COMPUTER CONTROL")
+        title_lbl.setFont(hud_font(11, QFont.Weight.Bold))
+        title_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        hdr.addWidget(title_lbl)
+
+        self._hdr_badge = QLabel("OFF · PRIVACY SAFE")
+        self._hdr_badge.setFont(hud_font(8, QFont.Weight.Bold))
+        self._hdr_badge.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: rgba(0, 212, 255, 14); "
+            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 8px;"
+        )
+        hdr.addWidget(self._hdr_badge)
+        hdr.addStretch()
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedSize(26, 26)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 3px; }}"
+            f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; }}"
+        )
+        close_btn.clicked.connect(self._do_close)
+        hdr.addWidget(close_btn)
+        root.addLayout(hdr)
+
+        def _sec(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setFont(hud_font(8, QFont.Weight.Bold))
+            lbl.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 1.5px;")
+            return lbl
+
+        def _btn(label: str, accent: str = "dim") -> QPushButton:
+            b = QPushButton(label)
+            b.setFixedHeight(30)
+            b.setFont(hud_font(8, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            if accent == "pri":
+                b.setStyleSheet(
+                    f"QPushButton {{ background: rgba(0, 212, 255, 28); color: {C.PRI}; "
+                    f"border: 1px solid {C.PRI}; border-radius: 4px; padding: 0 12px; }}"
+                    f"QPushButton:hover {{ background: rgba(0, 212, 255, 55); }}"
+                    f"QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"
+                )
+            elif accent == "danger":
+                b.setStyleSheet(
+                    f"QPushButton {{ background: rgba(255, 51, 85, 34); color: {C.RED}; "
+                    f"border: 1px solid {C.RED}; border-radius: 4px; padding: 0 12px; }}"
+                    f"QPushButton:hover {{ background: rgba(255, 51, 85, 70); }}"
+                    f"QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"
+                )
+            else:
+                b.setStyleSheet(
+                    f"QPushButton {{ background: transparent; color: {C.TEXT}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 0 10px; }}"
+                    f"QPushButton:hover {{ border-color: {C.PRI}; color: {C.PRI}; }}"
+                    f"QPushButton:checked {{ background: rgba(0, 212, 255, 30); border-color: {C.PRI}; color: {C.PRI}; }}"
+                )
+            return b
+
+        # Main scroll body
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        body_w = QWidget()
+        body_w.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(body_w)
+        lay.setContentsMargins(0, 2, 4, 2)
+        lay.setSpacing(8)
+
+        # 1. Share Source Picker
+        lay.addWidget(_sec("SHARE SOURCE SELECTION"))
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        self._btn_mode_screen = _btn("ENTIRE SCREEN")
+        self._btn_mode_window = _btn("APPLICATION WINDOW")
+        self._btn_mode_tab = _btn("BROWSER TAB")
+        for b, mode_key in (
+            (self._btn_mode_screen, "screen"),
+            (self._btn_mode_window, "window"),
+            (self._btn_mode_tab, "tab"),
+        ):
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, mk=mode_key: self._set_mode(mk))
+            mode_row.addWidget(b, 1)
+        self._btn_refresh_sources = _btn("↻ REFRESH")
+        self._btn_refresh_sources.clicked.connect(self._reload_sources)
+        mode_row.addWidget(self._btn_refresh_sources)
+        lay.addLayout(mode_row)
+
+        src_row = QHBoxLayout()
+        src_row.setSpacing(8)
+        self._source_combo = QComboBox()
+        self._source_combo.setFixedHeight(30)
+        self._source_combo.setFont(hud_font(9))
+        self._source_combo.setStyleSheet(
+            f"QComboBox {{ background: #000d14; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 2px 8px; }}"
+            f"QComboBox:focus {{ border-color: {C.PRI}; }}"
+            f"QComboBox QAbstractItemView {{ background: #011019; color: {C.TEXT}; selection-background-color: rgba(0, 212, 255, 45); }}"
+        )
+        src_row.addWidget(self._source_combo, 1)
+
+        self._btn_share_start = _btn("▶  SHARE SCREEN", "pri")
+        self._btn_share_stop = _btn("■  STOP SHARING", "danger")
+        self._btn_share_start.clicked.connect(self._start_sharing_clicked)
+        self._btn_share_stop.clicked.connect(self._stop_sharing_clicked)
+        src_row.addWidget(self._btn_share_start)
+        src_row.addWidget(self._btn_share_stop)
+        lay.addLayout(src_row)
+
+        self._tab_note_lbl = QLabel("")
+        self._tab_note_lbl.setWordWrap(True)
+        self._tab_note_lbl.setFont(hud_font(8))
+        self._tab_note_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        lay.addWidget(self._tab_note_lbl)
+
+        # 2. Split Preview + Live Telemetry
+        mid_row = QHBoxLayout()
+        mid_row.setSpacing(10)
+
+        self._preview_lbl = QLabel("NO SIGNAL\nSCREEN SHARING OFF\n(Zero Idle Capture)")
+        self._preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._preview_lbl.setFixedSize(310, 185)
+        self._preview_lbl.setFont(hud_font(8, QFont.Weight.Bold))
+        self._preview_lbl.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: #00080d; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px;"
+        )
+        mid_row.addWidget(self._preview_lbl)
+
+        info_box = QFrame()
+        info_box.setStyleSheet(
+            f"QFrame {{ background: rgba(0, 212, 255, 8); border: 1px solid {C.BORDER}; border-radius: 4px; }}"
+        )
+        info_lay = QVBoxLayout(info_box)
+        info_lay.setContentsMargins(10, 8, 10, 8)
+        info_lay.setSpacing(4)
+
+        def _kv(title: str) -> QLabel:
+            w = QLabel(f"{title}: --")
+            w.setWordWrap(True)
+            w.setFont(hud_font(8))
+            w.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent; border: none;")
+            info_lay.addWidget(w)
+            return w
+
+        self._lbl_perm = _kv("Permission")
+        self._lbl_vision = _kv("Live Vision")
+        self._lbl_control = _kv("Computer Control")
+        self._lbl_app = _kv("Current App")
+        self._lbl_stream_stats = _kv("Event Stream")
+        info_lay.addStretch()
+        mid_row.addWidget(info_box, 1)
+        lay.addLayout(mid_row)
+
+        # 3. Direct AI Computer Control Task Box
+        lay.addWidget(_sec("AI COMPUTER CONTROL & TASK RUNNER"))
+        task_row = QHBoxLayout()
+        task_row.setSpacing(6)
+        self._task_input = QLineEdit()
+        self._task_input.setFixedHeight(30)
+        self._task_input.setFont(hud_font(9))
+        self._task_input.setPlaceholderText("Command on live screen (e.g. Click Save, Fill this form, Fix visible error...)")
+        self._task_input.setStyleSheet(
+            f"QLineEdit {{ background: #000d14; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 2px 8px; }}"
+            f"QLineEdit:focus {{ border-color: {C.PRI}; }}"
+        )
+        self._task_input.returnPressed.connect(self._run_task_clicked)
+        task_row.addWidget(self._task_input, 1)
+
+        self._btn_observe = _btn("OBSERVE SCREEN")
+        self._btn_observe.clicked.connect(self._observe_clicked)
+        self._btn_run_task = _btn("RUN TASK", "pri")
+        self._btn_run_task.clicked.connect(self._run_task_clicked)
+        task_row.addWidget(self._btn_observe)
+        task_row.addWidget(self._btn_run_task)
+        lay.addLayout(task_row)
+
+        self._task_status_lbl = QLabel("Current Task: Idle")
+        self._task_status_lbl.setFont(hud_font(8))
+        self._task_status_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        lay.addWidget(self._task_status_lbl)
+
+        self._task_progress = QProgressBar()
+        self._task_progress.setRange(0, 100)
+        self._task_progress.setValue(0)
+        self._task_progress.setFixedHeight(10)
+        self._task_progress.setTextVisible(False)
+        self._task_progress.setStyleSheet(
+            f"QProgressBar {{ background: #001018; border: 1px solid {C.BORDER}; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background: {C.PRI}; border-radius: 2px; }}"
+        )
+        lay.addWidget(self._task_progress)
+
+        lay.addWidget(_sec("ACTION HISTORY & VERIFICATION LOG"))
+        self._history_box = QTextEdit()
+        self._history_box.setReadOnly(True)
+        self._history_box.setMinimumHeight(110)
+        self._history_box.setFont(hud_font(8))
+        self._history_box.setStyleSheet(
+            f"QTextEdit {{ background: #000910; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 6px; }}"
+        )
+        lay.addWidget(self._history_box)
+
+        scroll.setWidget(body_w)
+        root.addWidget(scroll, 1)
+
+        # Signal wiring
+        self._state_sig.connect(self._apply_state)
+        self._sources_sig.connect(self._apply_sources)
+        self._preview_sig.connect(self._apply_preview)
+        self._task_msg_sig.connect(self._on_task_msg)
+
+        self._subscribe_live()
+        self._set_mode("screen")
+        self._reload_sources()
+
+    def _subscribe_live(self) -> None:
+        from core import live_screen
+        mgr = live_screen.get_manager()
+        if self._unsub_state is None:
+            self._unsub_state = mgr.subscribe_state(lambda s: self._state_sig.emit(s))
+        if self._unsub_preview is None:
+            self._unsub_preview = mgr.subscribe_preview(lambda b: self._preview_sig.emit(b))
+
+    def _unsubscribe_live(self) -> None:
+        for attr in ("_unsub_state", "_unsub_preview"):
+            unsub = getattr(self, attr, None)
+            if unsub is not None:
+                try:
+                    unsub()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _do_close(self) -> None:
+        self._unsubscribe_live()
+        self.hide()
+        self.closed.emit()
+
+    def hideEvent(self, event) -> None:
+        self._unsubscribe_live()
+        super().hideEvent(event)
+
+    def _set_mode(self, mode: str) -> None:
+        self._source_mode = mode
+        self._btn_mode_screen.setChecked(mode == "screen")
+        self._btn_mode_window.setChecked(mode == "window")
+        self._btn_mode_tab.setChecked(mode == "tab")
+        self._populate_combo()
+
+    def _reload_sources(self) -> None:
+        from core import live_screen
+        threading.Thread(
+            target=lambda: self._sources_sig.emit(live_screen.list_share_sources()),
+            daemon=True,
+            name="bcai-ls-sources",
+        ).start()
+
+    def _apply_sources(self, catalog: dict) -> None:
+        if isinstance(catalog, dict):
+            self._catalog = catalog
+            note = str(catalog.get("tab_capability_note") or "")
+            self._tab_note_lbl.setText(note if self._source_mode == "tab" else "")
+        self._populate_combo()
+
+    def _populate_combo(self) -> None:
+        self._source_combo.clear()
+        bucket_key = {"screen": "screens", "window": "windows", "tab": "tabs"}.get(self._source_mode, "screens")
+        items = self._catalog.get(bucket_key, []) if isinstance(self._catalog, dict) else []
+        self._tab_note_lbl.setText(
+            str(self._catalog.get("tab_capability_note") or "") if self._source_mode == "tab" else ""
+        )
+        if not items:
+            self._source_combo.addItem(f"(No active {self._source_mode} targets found)", None)
+            return
+        for item in items:
+            label = f"{item.get('title') or item.get('source_id')}"
+            app = item.get("app_name") or ""
+            if app and app.lower() not in label.lower():
+                label = f"[{app}] {label}"
+            self._source_combo.addItem(label[:90], item)
+
+    def _start_sharing_clicked(self) -> None:
+        from core import live_screen
+        data = self._source_combo.currentData()
+        src = data if isinstance(data, dict) else {}
+        mgr = live_screen.get_manager()
+        threading.Thread(
+            target=lambda: mgr.start_sharing(
+                source_type=src.get("source_type") or self._source_mode,
+                source_id=src.get("source_id") or "",
+                title=src.get("title") or "",
+                hwnd=int(src.get("hwnd") or 0),
+                monitor_index=int(src.get("monitor_index") or 1),
+                consent=True,
+            ),
+            daemon=True,
+            name="bcai-ls-start",
+        ).start()
+
+    def _stop_sharing_clicked(self) -> None:
+        from core import live_screen
+        live_screen.get_manager().stop_sharing(reason="ui_stop_button")
+        self._preview_lbl.setPixmap(QPixmap())
+        self._preview_lbl.setText("NO SIGNAL\nSCREEN SHARING OFF\n(Zero Idle Capture)")
+
+    def _observe_clicked(self) -> None:
+        q = self._task_input.text().strip()
+        from core import live_automation
+        def _job():
+            res = live_automation.observe_screen(question=q, use_vision=True)
+            self._task_msg_sig.emit(res)
+        threading.Thread(target=_job, daemon=True, name="bcai-ls-observe").start()
+
+    def _run_task_clicked(self) -> None:
+        goal = self._task_input.text().strip()
+        if not goal:
+            return
+        from core import live_automation
+        def _job():
+            runner = live_automation.SmartTaskRunner(player=self._player)
+            res = runner.execute_task(goal=goal)
+            self._task_msg_sig.emit(res)
+        threading.Thread(target=_job, daemon=True, name="bcai-ls-task").start()
+
+    def _on_task_msg(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        status = str(payload.get("status") or "")
+        msg = (
+            payload.get("reason")
+            or payload.get("error")
+            or payload.get("message")
+            or ""
+        )
+        if status == "done" and payload.get("action") == "live_screen_observe":
+            va = payload.get("vision_analysis") or {}
+            ans = va.get("answer") or va.get("state_summary") or f"Observed {payload.get('active_window') or 'screen'}"
+            self._task_status_lbl.setText(f"Observed: {str(ans)[:120]}")
+        elif msg:
+            self._task_status_lbl.setText(f"Task Status ({status}): {str(msg)[:120]}")
+
+    def _apply_preview(self, jpeg_bytes: bytes) -> None:
+        if not jpeg_bytes:
+            return
+        pix = QPixmap()
+        if pix.loadFromData(jpeg_bytes):
+            scaled = pix.scaled(
+                self._preview_lbl.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._preview_lbl.setPixmap(scaled)
+
+    def _apply_state(self, snap: object) -> None:
+        if not isinstance(snap, dict):
+            return
+        active = bool(snap.get("sharing_active"))
+        if active:
+            self._hdr_badge.setText("●  SCREEN SHARING ACTIVE")
+            self._hdr_badge.setStyleSheet(
+                f"color: {C.GREEN}; background: rgba(0, 255, 136, 20); "
+                f"border: 1px solid {C.GREEN}; border-radius: 3px; padding: 3px 8px;"
+            )
+        else:
+            self._hdr_badge.setText("OFF · PRIVACY SAFE")
+            self._hdr_badge.setStyleSheet(
+                f"color: {C.TEXT_DIM}; background: rgba(0, 212, 255, 14); "
+                f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 8px;"
+            )
+            self._preview_lbl.setPixmap(QPixmap())
+            self._preview_lbl.setText("NO SIGNAL\nSCREEN SHARING OFF\n(Zero Idle Capture)")
+
+        self._btn_share_stop.setEnabled(active)
+        self._lbl_perm.setText(f"Permission: {snap.get('permission_status', 'OFF')}")
+        self._lbl_vision.setText(f"Live Vision: {snap.get('vision_status', 'OFF')}")
+        self._lbl_control.setText(f"Computer Control: {snap.get('control_status', 'IDLE')}")
+        app_txt = snap.get("active_app") or "--"
+        win_txt = snap.get("active_window_title") or ""
+        self._lbl_app.setText(f"Current App: {app_txt}" + (f" ({win_txt[:36]})" if win_txt else ""))
+
+        m = snap.get("metrics") or {}
+        self._lbl_stream_stats.setText(
+            f"Stream: tx {m.get('frames_transmitted', 0)} / skipped {m.get('frames_skipped_static', 0)}"
+            + (f" · {m.get('resolution')}" if m.get("resolution") else "")
+        )
+
+        task = snap.get("current_task") or {}
+        if task.get("goal"):
+            self._task_status_lbl.setText(
+                f"Task [{str(task.get('status', '')).upper()}]: {task.get('goal')} — {task.get('current_step') or ''}"[:120]
+            )
+            self._task_progress.setValue(int(task.get("progress_pct") or 0))
+        else:
+            self._task_progress.setValue(0)
+
+        hist = snap.get("action_history") or []
+        lines = []
+        for item in hist[:20]:
+            v_tag = " [VERIFIED]" if item.get("verified") else ""
+            lines.append(
+                f"[{item.get('timestamp', '--:--:--')}] {item.get('action', '')}({item.get('target', '')}) "
+                f"-> {item.get('status', '')}{v_tag}: {item.get('detail', '')}"
+            )
+        self._history_box.setPlainText("\n".join(lines) if lines else "No computer control actions executed yet.")
+
+
+
+# ── Live Screen Sharing & AI Computer Control Overlay ───────────────────────
+
+class LiveScreenOverlay(QWidget):
+    """Futuristic cyan/electric-blue Live Screen Sharing & AI Control HUD panel."""
+
+    closed = pyqtSignal()
+    _state_sig = pyqtSignal(object)
+    _sources_sig = pyqtSignal(object)
+    _task_result_sig = pyqtSignal(object)
+
+    def __init__(self, parent=None, ui_owner=None):
+        super().__init__(parent)
+        self._ui_owner = ui_owner
+        self._sources_catalog: dict[str, list[dict]] = {"screens": [], "windows": [], "tabs": []}
+        self._selected_type = "screen"
+        self._unsub_state = None
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedSize(760, 620)
+        self.setStyleSheet(
+            f"LiveScreenOverlay {{ background: rgba(0, 6, 10, 246); "
+            f"border: 1px solid {C.BORDER_B}; border-radius: 6px; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        # Header + Close
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        title_lbl = QLabel("◈  LIVE SCREEN SHARING  ·  AI COMPUTER CONTROL")
+        title_lbl.setFont(hud_font(11, QFont.Weight.Bold))
+        title_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        hdr.addWidget(title_lbl, 1)
+
+        self._active_pill = QLabel("○ SHARE OFF · ZERO CAPTURE")
+        self._active_pill.setFont(hud_font(8, QFont.Weight.Bold))
+        self._active_pill.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: rgba(0, 212, 255, 10); "
+            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 8px;"
+        )
+        hdr.addWidget(self._active_pill)
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedSize(26, 26)
+        close_btn.setFont(hud_font(9, QFont.Weight.Bold))
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 3px; }}"
+            f"QPushButton:hover {{ color: {C.RED}; border-color: {C.RED}; }}"
+        )
+        close_btn.clicked.connect(self._do_close)
+        hdr.addWidget(close_btn)
+        root.addLayout(hdr)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"color: {C.BORDER};")
+        root.addWidget(sep)
+
+        def _cyber_btn(text: str, accent: str = "PRI") -> QPushButton:
+            b = QPushButton(text)
+            b.setFixedHeight(30)
+            b.setFont(hud_font(8, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            col = getattr(C, accent, C.PRI)
+            b.setStyleSheet(
+                f"QPushButton {{ background: rgba(0, 212, 255, 16); color: {col}; "
+                f"border: 1px solid {col}; border-radius: 3px; padding: 0 10px; }}"
+                f"QPushButton:hover {{ background: rgba(0, 212, 255, 36); color: {C.WHITE}; }}"
+                f"QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; background: transparent; }}"
+            )
+            return b
+
+        def _sec_lbl(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setFont(hud_font(8, QFont.Weight.Bold))
+            lbl.setStyleSheet(f"color: {C.PRI}; background: transparent; padding-top: 2px;")
+            return lbl
+
+        # Scrollable content body
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
+        body = QWidget()
+        body.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(2, 2, 6, 4)
+        lay.setSpacing(8)
+
+        # 1. Share Source Picker + Instant Start / Stop
+        lay.addWidget(_sec_lbl("SHARE SOURCE SELECTION (EXPLICIT CONSENT REQUIRED)"))
+        src_mode_row = QHBoxLayout()
+        src_mode_row.setSpacing(6)
+        self._tab_screen = _cyber_btn("ENTIRE SCREEN", "PRI")
+        self._tab_window = _cyber_btn("APPLICATION WINDOW", "PRI")
+        self._tab_browser = _cyber_btn("BROWSER TAB", "PRI")
+        self._btn_refresh_sources = _cyber_btn("↻ REFRESH SOURCES", "TEXT")
+        self._tab_screen.clicked.connect(lambda: self._switch_source_type("screen"))
+        self._tab_window.clicked.connect(lambda: self._switch_source_type("window"))
+        self._tab_browser.clicked.connect(lambda: self._switch_source_type("tab"))
+        self._btn_refresh_sources.clicked.connect(self._load_sources_async)
+        src_mode_row.addWidget(self._tab_screen)
+        src_mode_row.addWidget(self._tab_window)
+        src_mode_row.addWidget(self._tab_browser)
+        src_mode_row.addStretch()
+        src_mode_row.addWidget(self._btn_refresh_sources)
+        lay.addLayout(src_mode_row)
+
+        combo_row = QHBoxLayout()
+        combo_row.setSpacing(8)
+        self._source_combo = QComboBox()
+        self._source_combo.setFixedHeight(30)
+        self._source_combo.setFont(hud_font(9))
+        self._source_combo.setStyleSheet(
+            f"QComboBox {{ background: #010e15; color: {C.TEXT}; border: 1px solid {C.BORDER_B}; "
+            f"border-radius: 3px; padding: 2px 8px; }}"
+            f"QComboBox QAbstractItemView {{ background: #010d14; color: {C.TEXT}; "
+            f"selection-background-color: {C.PRI_GHO}; border: 1px solid {C.BORDER_B}; }}"
+        )
+        self._btn_share_start = _cyber_btn("▶  SHARE SCREEN", "GREEN")
+        self._btn_share_stop = _cyber_btn("■  STOP SHARING", "RED")
+        self._btn_share_start.clicked.connect(self._on_start_sharing)
+        self._btn_share_stop.clicked.connect(self._on_stop_sharing)
+        combo_row.addWidget(self._source_combo, 1)
+        combo_row.addWidget(self._btn_share_start)
+        combo_row.addWidget(self._btn_share_stop)
+        lay.addLayout(combo_row)
+
+        self._source_note_lbl = QLabel(
+            "Privacy Lock: Zero capture occurs while sharing is OFF. Select a source and click SHARE SCREEN."
+        )
+        self._source_note_lbl.setWordWrap(True)
+        self._source_note_lbl.setFont(hud_font(8))
+        self._source_note_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        lay.addWidget(self._source_note_lbl)
+
+        # 2. Split Preview + Live Status Telemetry
+        mid_row = QHBoxLayout()
+        mid_row.setSpacing(10)
+
+        # Preview frame
+        prev_card = QFrame()
+        prev_card.setStyleSheet(
+            f"QFrame {{ background: #00090f; border: 1px solid {C.BORDER}; border-radius: 4px; }}"
+        )
+        prev_card.setFixedSize(290, 174)
+        prev_lay = QVBoxLayout(prev_card)
+        prev_lay.setContentsMargins(4, 4, 4, 4)
+        self._preview_lbl = QLabel("SCREEN SHARE INACTIVE\nFrame Buffer Empty")
+        self._preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._preview_lbl.setWordWrap(True)
+        self._preview_lbl.setFont(hud_font(8))
+        self._preview_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; border: none; background: transparent;")
+        prev_lay.addWidget(self._preview_lbl, 1)
+        mid_row.addWidget(prev_card)
+
+        # Telemetry grid
+        tel_card = QFrame()
+        tel_card.setStyleSheet(
+            f"QFrame {{ background: rgba(0, 212, 255, 8); border: 1px solid {C.BORDER}; border-radius: 4px; }}"
+        )
+        tel_lay = QVBoxLayout(tel_card)
+        tel_lay.setContentsMargins(10, 8, 10, 8)
+        tel_lay.setSpacing(5)
+
+        def _stat_row(k: str) -> QLabel:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            kl = QLabel(k)
+            kl.setFont(hud_font(8, QFont.Weight.Bold))
+            kl.setStyleSheet(f"color: {C.TEXT_DIM}; border: none; background: transparent;")
+            kl.setFixedWidth(122)
+            vl = QLabel("--")
+            vl.setFont(hud_font(8, QFont.Weight.Bold))
+            vl.setStyleSheet(f"color: {C.TEXT}; border: none; background: transparent;")
+            vl.setWordWrap(True)
+            row.addWidget(kl)
+            row.addWidget(vl, 1)
+            tel_lay.addLayout(row)
+            return vl
+
+        self._val_permission = _stat_row("PERMISSION")
+        self._val_vision = _stat_row("LIVE VISION")
+        self._val_control = _stat_row("AI CONTROL")
+        self._val_app = _stat_row("ACTIVE APP")
+        self._val_window = _stat_row("WINDOW / TAB")
+        self._val_metrics = _stat_row("EVENT STREAM")
+        mid_row.addWidget(tel_card, 1)
+        lay.addLayout(mid_row)
+
+        # 3. AI Computer Control Task Execution + Progress
+        lay.addWidget(_sec_lbl("SMART TASK EXECUTION & VERIFICATION"))
+        task_cmd_row = QHBoxLayout()
+        task_cmd_row.setSpacing(6)
+        self._task_input = QLineEdit()
+        self._task_input.setFixedHeight(30)
+        self._task_input.setFont(hud_font(9))
+        self._task_input.setPlaceholderText("Command on shared screen (e.g. 'Observe visible errors' or 'Open Settings')...")
+        self._task_input.setStyleSheet(
+            f"QLineEdit {{ background: #010e15; color: {C.TEXT}; border: 1px solid {C.BORDER}; "
+            f"border-radius: 3px; padding: 2px 8px; }}"
+            f"QLineEdit:focus {{ border-color: {C.PRI}; }}"
+        )
+        self._task_input.returnPressed.connect(self._on_run_task)
+        self._btn_run_task = _cyber_btn("⚡ RUN TASK", "PRI")
+        self._btn_observe = _cyber_btn("👁 OBSERVE", "PRI")
+        self._btn_run_task.clicked.connect(self._on_run_task)
+        self._btn_observe.clicked.connect(self._on_observe)
+        task_cmd_row.addWidget(self._task_input, 1)
+        task_cmd_row.addWidget(self._btn_observe)
+        task_cmd_row.addWidget(self._btn_run_task)
+        lay.addLayout(task_cmd_row)
+
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(8)
+        self._task_status_lbl = QLabel("Current Task: IDLE")
+        self._task_status_lbl.setFont(hud_font(8, QFont.Weight.Bold))
+        self._task_status_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        self._task_progress = QProgressBar()
+        self._task_progress.setRange(0, 100)
+        self._task_progress.setValue(0)
+        self._task_progress.setFixedHeight(14)
+        self._task_progress.setTextVisible(True)
+        self._task_progress.setStyleSheet(
+            f"QProgressBar {{ background: #010c12; border: 1px solid {C.BORDER}; "
+            f"border-radius: 3px; color: {C.WHITE}; font-size: 8px; text-align: center; }}"
+            f"QProgressBar::chunk {{ background: {C.PRI}; border-radius: 2px; }}"
+        )
+        prog_row.addWidget(self._task_status_lbl, 2)
+        prog_row.addWidget(self._task_progress, 1)
+        lay.addLayout(prog_row)
+
+        # 4. Action History
+        lay.addWidget(_sec_lbl("VERIFIED ACTION HISTORY"))
+        self._history_box = QTextEdit()
+        self._history_box.setReadOnly(True)
+        self._history_box.setFixedHeight(112)
+        self._history_box.setFont(hud_font(8))
+        self._history_box.setStyleSheet(
+            f"QTextEdit {{ background: #000a10; color: {C.TEXT}; border: 1px solid {C.BORDER}; "
+            f"border-radius: 4px; padding: 6px; }}"
+        )
+        lay.addWidget(self._history_box)
+
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        self._msg_lbl = QLabel("")
+        self._msg_lbl.setWordWrap(True)
+        self._msg_lbl.setFont(hud_font(8))
+        self._msg_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        root.addWidget(self._msg_lbl)
+
+        self._state_sig.connect(self._apply_state)
+        self._sources_sig.connect(self._apply_sources)
+        self._task_result_sig.connect(self._on_task_result)
+
+        self._poll_tmr = QTimer(self)
+        self._poll_tmr.setInterval(450)
+        self._poll_tmr.timeout.connect(self._poll_snapshot)
+
+        self._load_sources_async()
+        self._subscribe_manager()
+        self._poll_tmr.start()
+
+    def _subscribe_manager(self) -> None:
+        try:
+            from core import live_screen
+            mgr = live_screen.get_manager()
+            self._unsub_state = mgr.subscribe_state(
+                lambda s: self._state_sig.emit(s) if not self.isHidden() else None
+            )
+            self._apply_state(mgr.snapshot(include_preview=True))
+        except Exception as exc:
+            self._msg_lbl.setText(f"Live screen manager unavailable: {exc}")
+
+    def _poll_snapshot(self) -> None:
+        if not self.isVisible():
+            return
+        try:
+            from core import live_screen
+            mgr = live_screen.get_manager()
+            self._apply_state(mgr.snapshot(include_preview=mgr.is_sharing))
+        except Exception:
+            pass
+
+    def _switch_source_type(self, stype: str) -> None:
+        self._selected_type = stype
+        for key, btn in (
+            ("screen", self._tab_screen),
+            ("window", self._tab_window),
+            ("tab", self._tab_browser),
+        ):
+            active = (key == stype)
+            bg = "rgba(0, 212, 255, 42)" if active else "rgba(0, 212, 255, 10)"
+            brd = C.PRI if active else C.BORDER
+            col = C.WHITE if active else C.TEXT_DIM
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {col}; border: 1px solid {brd}; "
+                f"border-radius: 3px; padding: 0 10px; }}"
+            )
+        self._populate_combo()
+
+    def _load_sources_async(self) -> None:
+        def _worker():
+            try:
+                from core import live_screen
+                self._sources_sig.emit(live_screen.list_share_sources())
+            except Exception as exc:
+                self._sources_sig.emit({"screens": [], "windows": [], "tabs": [], "error": str(exc)})
+
+        threading.Thread(target=_worker, daemon=True, name="bcai-ls-sources").start()
+
+    def _apply_sources(self, catalog: dict) -> None:
+        self._sources_catalog = catalog or {"screens": [], "windows": [], "tabs": []}
+        self._switch_source_type(self._selected_type)
+
+    def _populate_combo(self) -> None:
+        self._source_combo.clear()
+        bucket_key = {"screen": "screens", "window": "windows", "tab": "tabs"}.get(self._selected_type, "screens")
+        items = self._sources_catalog.get(bucket_key, [])
+        if not items:
+            self._source_combo.addItem(f"(No {self._selected_type} detected — click Refresh Sources)", None)
+            self._source_note_lbl.setText(f"No {self._selected_type} target currently open.")
+            return
+        for it in items:
+            label = f"{it.get('title', 'Unknown')} [{it.get('app_name', '')}]"
+            self._source_combo.addItem(label, it)
+        if self._selected_type == "tab":
+            note = items[0].get("fallback_note") or (
+                "Browser Tab mode attaches to live Managed Browser tabs or active open browser windows."
+            )
+            self._source_note_lbl.setText(note)
+        elif self._selected_type == "window":
+            self._source_note_lbl.setText("Captures the chosen application window directly via native Win32 surface.")
+        else:
+            self._source_note_lbl.setText("Captures the selected display monitor continuously via event-driven delta streaming.")
+
+    def _on_start_sharing(self) -> None:
+        src = self._source_combo.currentData()
+        from core import live_screen
+        mgr = live_screen.get_manager()
+        res = mgr.start_sharing(
+            source=src,
+            source_type=self._selected_type,
+            consent_granted=True,
+            actor="user",
+        )
+        if res.get("ok"):
+            self._msg_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
+            self._msg_lbl.setText(f"Live Screen Sharing ACTIVE: {(res.get('source') or {}).get('title', '')}")
+        else:
+            self._msg_lbl.setStyleSheet(f"color: {C.RED}; background: transparent;")
+            self._msg_lbl.setText(str(res.get("error") or "Failed starting live share."))
+        self._apply_state(mgr.snapshot(include_preview=True))
+
+    def _on_stop_sharing(self) -> None:
+        from core import live_screen
+        mgr = live_screen.get_manager()
+        mgr.stop_sharing(reason="ui_stop_button")
+        self._preview_lbl.setPixmap(QPixmap())
+        self._preview_lbl.setText("SCREEN SHARE STOPPED\nFrame Buffers Cleared Immediately")
+        self._msg_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        self._msg_lbl.setText("Live screen capture terminated immediately.")
+        self._apply_state(mgr.snapshot(include_preview=False))
+
+    def _on_observe(self) -> None:
+        self._btn_observe.setEnabled(False)
+        self._msg_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        self._msg_lbl.setText("Observing live screen context...")
+
+        def _worker():
+            try:
+                from core import live_automation
+                res = live_automation.observe_screen(
+                    question=self._task_input.text().strip(),
+                    use_vision=True,
+                )
+            except Exception as exc:
+                res = {"status": "failed", "reason": str(exc)}
+            self._task_result_sig.emit({"kind": "observe", "result": res})
+
+        threading.Thread(target=_worker, daemon=True, name="bcai-ls-observe").start()
+
+    def _on_run_task(self) -> None:
+        goal = self._task_input.text().strip()
+        if not goal:
+            self._msg_lbl.setText("Enter a task command or send via voice/chat.")
+            return
+        self._btn_run_task.setEnabled(False)
+        self._msg_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        self._msg_lbl.setText(f"Executing task: {goal}")
+
+        def _worker():
+            try:
+                if self._ui_owner and callable(getattr(self._ui_owner, "on_text_command", None)):
+                    # Also let SmartTaskRunner run directly if user requested computer control from panel
+                    from core import live_automation
+                    runner = live_automation.SmartTaskRunner(player=self._ui_owner)
+                    res = runner.execute_task(goal=goal)
+                else:
+                    from core import live_automation
+                    res = live_automation.SmartTaskRunner().execute_task(goal=goal)
+            except Exception as exc:
+                res = {"status": "failed", "reason": str(exc)}
+            self._task_result_sig.emit({"kind": "task", "result": res})
+
+        threading.Thread(target=_worker, daemon=True, name="bcai-ls-task").start()
+
+    def _on_task_result(self, payload: dict) -> None:
+        self._btn_observe.setEnabled(True)
+        self._btn_run_task.setEnabled(True)
+        res = (payload or {}).get("result") or {}
+        st = res.get("status", "")
+        if st == "done":
+            self._msg_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
+            if (payload or {}).get("kind") == "observe":
+                va = res.get("vision_analysis") or {}
+                summary = va.get("state_summary") or va.get("answer") or f"Observed {res.get('active_window') or 'screen'}."
+                self._msg_lbl.setText(summary[:220])
+            else:
+                self._msg_lbl.setText(f"Verified task complete ({res.get('steps_completed', 0)} step(s)).")
+        else:
+            self._msg_lbl.setStyleSheet(f"color: {C.RED if st == 'failed' else C.ACC}; background: transparent;")
+            self._msg_lbl.setText(str(res.get("reason") or res.get("error") or res.get("message") or st)[:220])
+        self._poll_snapshot()
+
+    def _apply_state(self, snap: dict) -> None:
+        if not isinstance(snap, dict):
+            return
+        active = bool(snap.get("sharing_active"))
+        self._btn_share_stop.setEnabled(active)
+        if active:
+            self._active_pill.setText("● SCREEN SHARING ACTIVE")
+            self._active_pill.setStyleSheet(
+                f"color: {C.GREEN}; background: rgba(0, 255, 136, 22); "
+                f"border: 1px solid {C.GREEN}; border-radius: 3px; padding: 3px 8px;"
+            )
+        else:
+            self._active_pill.setText("○ SHARE OFF · ZERO CAPTURE")
+            self._active_pill.setStyleSheet(
+                f"color: {C.TEXT_DIM}; background: rgba(0, 212, 255, 8); "
+                f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 8px;"
+            )
+
+        self._val_permission.setText(str(snap.get("permission_status") or "OFF"))
+        self._val_permission.setStyleSheet(
+            f"color: {C.GREEN if active else C.TEXT_DIM}; border: none; background: transparent;"
+        )
+        self._val_vision.setText(str(snap.get("vision_status") or "IDLE (OFF)"))
+        self._val_vision.setStyleSheet(
+            f"color: {C.PRI if active else C.TEXT_DIM}; border: none; background: transparent;"
+        )
+        ctrl = str(snap.get("control_status") or "STANDBY")
+        self._val_control.setText(ctrl)
+        self._val_control.setStyleSheet(
+            f"color: {C.GREEN if 'EXECUT' in ctrl or 'READY' in ctrl else C.TEXT_MED}; "
+            f"border: none; background: transparent;"
+        )
+        self._val_app.setText(str(snap.get("active_app") or "--"))
+        src = snap.get("source") or {}
+        win_txt = snap.get("active_window_title") or src.get("title") or "--"
+        self._val_window.setText(str(win_txt)[:65])
+
+        cap_cnt = snap.get("frames_captured", 0)
+        tx_cnt = snap.get("frames_streamed", 0)
+        skip_cnt = snap.get("events_skipped_unchanged", 0)
+        res_sz = snap.get("resolution")
+        res_str = f"{res_sz[0]}x{res_sz[1]}" if isinstance(res_sz, (list, tuple)) and len(res_sz) == 2 and res_sz[0] else "--"
+        self._val_metrics.setText(
+            f"{res_str} · delta-tx={tx_cnt}/{cap_cnt} (skipped static={skip_cnt})"
+        )
+
+        # Preview frame update (never cached after stop)
+        if active and snap.get("preview_jpeg_b64"):
+            try:
+                import base64 as _b64
+                raw = _b64.b64decode(snap["preview_jpeg_b64"])
+                pix = QPixmap()
+                if pix.loadFromData(raw):
+                    scaled = pix.scaled(
+                        self._preview_lbl.size(),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self._preview_lbl.setPixmap(scaled)
+            except Exception:
+                pass
+        elif not active:
+            self._preview_lbl.setPixmap(QPixmap())
+            self._preview_lbl.setText("SCREEN SHARE INACTIVE\nFrame Buffer Empty")
+
+        # Task Progress
+        task_name = str(snap.get("current_task") or "")
+        t_stat = str(snap.get("task_status") or "IDLE")
+        t_prog = int(snap.get("task_progress") or 0)
+        self._task_status_lbl.setText(
+            f"Task ({t_stat}): {task_name[:52]}" if task_name else f"Current Task: {t_stat}"
+        )
+        self._task_progress.setValue(max(0, min(100, t_prog)))
+
+        # Action History
+        hist = snap.get("action_history") or []
+        lines = []
+        for item in list(reversed(hist))[:20]:
+            ts = item.get("ts") or item.get("timestamp") or ""
+            act = item.get("action") or ""
+            st = item.get("status") or ""
+            v_mark = "✓" if item.get("verified") else "·"
+            det = item.get("detail") or item.get("target") or ""
+            lines.append(f"[{ts}] {v_mark} {act} ({st}) — {det}")
+        self._history_box.setPlainText("\n".join(lines) if lines else "No computer control actions recorded yet.")
+
+    def _do_close(self):
+        self._poll_tmr.stop()
+        if self._unsub_state:
+            try:
+                self._unsub_state()
+            except Exception:
+                pass
+            self._unsub_state = None
+        self.hide()
+        self.closed.emit()
+
+    def closeEvent(self, e):
+        self._poll_tmr.stop()
+        if self._unsub_state:
+            try:
+                self._unsub_state()
+            except Exception:
+                pass
+            self._unsub_state = None
+        super().closeEvent(e)
+
+
+
+

@@ -241,14 +241,20 @@ class PipelineEngine:
         return self._history[cut:]
 
     # ── the four methods main.py calls ───────────────────────────────────────
-    async def send_realtime_input(self, *, audio) -> None:
-        """Microphone PCM. Buffered until the turn ends; recognised then.
+    async def send_realtime_input(self, *, audio=None, video=None, media=None, text=None, **_) -> None:
+        """Microphone PCM (and optional live screen video frame for pipeline engines).
 
         Nothing is sent anywhere while the user is still speaking. With no STT
         configured the bytes are dropped rather than accumulated, so text-only
         operation does not grow a buffer nobody will ever read.
         """
-        if self._stt is None or self._closed:
+        if self._closed:
+            return
+        if video is not None:
+            # Keep only the latest frame reference for local vision queries without
+            # flooding LLM history; live context is queried via live_screen_control.
+            self._latest_live_video = video
+        if audio is None or self._stt is None:
             return
         data = _pcm_of(audio)
         if not data:

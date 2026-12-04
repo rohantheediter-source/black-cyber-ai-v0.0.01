@@ -27,9 +27,9 @@ from pathlib import Path
 
 from core import outcome
 
-_WEB = {"web_search", "search_web", "fetch_page"}
-KNOWN = ("search_web", "web_search", "fetch_page", "notes", "write_file", "file_processor",
-         "recall_memory")
+_WEB = {"web_search", "search_web", "fetch_page", "extract_page_links", "download_file"}
+KNOWN = ("search_web", "web_search", "fetch_page", "extract_page_links", "download_file",
+         "notes", "write_file", "file_processor", "recall_memory")
 _MAX_WRITE = 2_000_000
 
 _DECLS = {
@@ -80,6 +80,34 @@ _DECLS = {
         "name": "recall_memory",
         "description": "Look up a stored fact about the user. Empty query lists all.",
         "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}},
+    },
+    "extract_page_links": {
+        "name": "extract_page_links",
+        "description": (
+            "Inspect a public web page and extract direct downloadable file links "
+            "(PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, ZIP, RAR, CSV, TXT, images, packages). "
+            "Public http(s) URLs only. Skips login/CAPTCHA/paywall pages."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {
+            "url": {"type": "STRING", "description": "Public webpage URL starting with http(s)"},
+            "extensions": {"type": "STRING", "description": "Optional comma-separated extensions e.g. 'pdf,docx,zip'"},
+            "max_links": {"type": "INTEGER", "description": "Maximum candidate links to return (default 20)"},
+        }, "required": ["url"]},
+    },
+    "download_file": {
+        "name": "download_file",
+        "description": (
+            "Download a real file from a public http(s) URL into the exact user-specified "
+            "local folder, create the folder if missing, preserve original filename, never "
+            "overwrite existing files unless permitted, and verify non-empty integrity on disk. "
+            "Never executes downloaded files."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {
+            "url": {"type": "STRING", "description": "Public http(s) URL of the downloadable file"},
+            "destination": {"type": "STRING", "description": "Exact user-specified local folder path (e.g. D:\\Study\\Class 10\\Maths)"},
+            "filename": {"type": "STRING", "description": "Optional filename override; leave empty to preserve original filename"},
+            "overwrite": {"type": "BOOLEAN", "description": "Must remain false unless user explicitly approved overwriting existing files"},
+        }, "required": ["url", "destination"]},
     },
 }
 
@@ -152,6 +180,10 @@ class TaskTools:
         try:
             if name == "fetch_page":
                 return self._fetch(args)
+            if name == "extract_page_links":
+                return self._extract_page_links(args)
+            if name == "download_file":
+                return self._download_file(args)
             if name == "search_web":
                 return self._search(args)
             if name == "notes":
@@ -204,6 +236,14 @@ class TaskTools:
         rows = _ddg_news(query, max_results=n) if args.get("news") else _ddg_search(query, max_results=n)
         rows = [r for r in rows or [] if r.get("url")]
         if not rows:
+            # Grounded Google search fallback if DDG returned empty / throttled
+            try:
+                from actions.web_search import _gemini_search
+                g_text = _gemini_search(query)
+                if g_text and g_text.strip():
+                    return outcome.untrusted("web", f"Grounded search results for {query}:\n{g_text.strip()[:8000]}")
+            except Exception:
+                pass
             return outcome.failed("search_web", "no results — try other words or another language",
                                   query=query)
         lines = [f"Results for: {query}"]
@@ -233,3 +273,169 @@ class TaskTools:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return outcome.done("write_file", saved=str(target), bytes=target.stat().st_size)
+
+    def _extract_page_links(self, args: dict) -> str:
+        from urllib.parse import urljoin, urlparse
+        import requests
+        from bs4 import BeautifulSoup
+        from core.tasks import web
+
+        url = str(args.get("url") or "").strip()
+        try:
+            checked = web.check_url(url)
+        except web.Refused as e:
+            return outcome.failed("extract_page_links", str(e), url=url)
+
+        exts_raw = str(args.get("extensions") or "").strip()
+        wanted = tuple(
+            e if e.startswith(".") else f".{e}"
+            for e in (tok.strip().lower() for tok in exts_raw.replace(",", " ").split())
+            if e
+        ) or (
+            ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+            ".zip", ".rar", ".7z", ".csv", ".txt", ".png", ".jpg", ".jpeg", ".webp",
+            ".exe", ".msi", ".whl",
+        )
+        max_links = max(1, min(40, int(args.get("max_links") or 20)))
+
+        try:
+            current = checked
+            resp = None
+            for _ in range(5):
+                resp = requests.get(current, headers={"User-Agent": web._UA}, timeout=web._TIMEOUT, allow_redirects=False)
+                if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
+                    nxt = resp.headers.get("Location")
+                    resp.close()
+                    if not nxt:
+                        break
+                    current = web.check_url(urljoin(current, nxt))
+                    continue
+                break
+        except web.Refused as e:
+            return outcome.failed("extract_page_links", str(e), url=url)
+        except Exception as e:
+            return outcome.failed("extract_page_links", f"request failed: {type(e).__name__}", url=url)
+
+        if resp is None:
+            return outcome.failed("extract_page_links", "empty response", url=url)
+        if resp.status_code in (401, 403):
+            return outcome.failed("extract_page_links", f"access restricted (HTTP {resp.status_code}); manual login/permission required", url=current)
+        if resp.status_code >= 400:
+            return outcome.failed("extract_page_links", f"site returned HTTP {resp.status_code}", url=current)
+
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "html" not in ctype and any(current.lower().split("?")[0].endswith(e) for e in wanted):
+            return outcome.untrusted("web", f"Direct downloadable URL: {current}")
+
+        sample = (resp.text or "")[:6000].lower()
+        if any(m in sample for m in ("captcha", "verify you are human", "sign in to continue", "subscription required", "paywall")):
+            return outcome.failed("extract_page_links", "page requires CAPTCHA, login, or paywall; skipped", url=current)
+
+        soup = BeautifulSoup(resp.text or "", "html.parser")
+        lines = [f"Candidate downloadable links from {current}:"]
+        seen: set[str] = set()
+
+        def _consider(raw_ref: str, label: str, forced: bool = False) -> None:
+            href = str(raw_ref or "").strip()
+            if not href or href.startswith(("#", "javascript:", "mailto:")):
+                return
+            absu = urljoin(current, href)
+            parsed = urlparse(absu)
+            if parsed.scheme.lower() not in ("http", "https") or absu in seen:
+                return
+            plow = (parsed.path or "").lower()
+            qlow = (parsed.query or "").lower()
+            ulow = absu.lower()
+            ext_hit = (
+                any(plow.endswith(e) for e in wanted)
+                or any((e in qlow or f"{e.lstrip('.')}" in qlow and "download" in ulow) for e in wanted)
+                or "drive.google.com/file/d/" in ulow
+            )
+            if forced or ext_hit or any(k in ulow for k in ("export=download", "dl=1", "download=true")):
+                seen.add(absu)
+                lbl = " ".join((label or "").split())[:100] or Path(parsed.path).name or absu
+                lines.append(f"- {lbl}: {absu}")
+
+        for a in soup.find_all("a", href=True):
+            _consider(a.get("href") or "", a.get_text(" ", strip=True), forced=a.has_attr("download"))
+            if len(seen) >= max_links:
+                break
+        if len(seen) < max_links:
+            for tag_name, attr in (("iframe", "src"), ("embed", "src"), ("object", "data")):
+                for tag in soup.find_all(tag_name):
+                    _consider(tag.get(attr) or "", tag.get("title") or tag_name)
+                    if len(seen) >= max_links:
+                        break
+        if len(lines) == 1:
+            return outcome.failed("extract_page_links", "no direct downloadable links found on page", url=current)
+        return outcome.untrusted("web", "\n".join(lines))
+
+    def _download_file(self, args: dict) -> str:
+        import re as _re
+        from urllib.parse import urljoin
+        import requests
+        from actions import file_controller as fc
+        from core.tasks import web
+
+        url = str(args.get("url") or "").strip()
+        dest = str(args.get("destination") or "").strip()
+        fname = str(args.get("filename") or args.get("name") or "").strip()
+        overwrite = bool(args.get("overwrite", False))
+
+        if not url:
+            return outcome.failed("download_file", "url is required")
+        if not dest:
+            return outcome.failed("download_file", "destination folder is required")
+        try:
+            checked = web.check_url(url)
+            # Validate every redirect target with web.check_url before downloading
+            current = checked
+            for _ in range(5):
+                r_probe = requests.get(
+                    current,
+                    headers={"User-Agent": web._UA},
+                    timeout=min(15, web._TIMEOUT),
+                    allow_redirects=False,
+                    stream=True,
+                )
+                try:
+                    if r_probe.is_redirect or r_probe.status_code in (301, 302, 303, 307, 308):
+                        nxt = r_probe.headers.get("Location")
+                        if not nxt:
+                            break
+                        current = web.check_url(urljoin(current, nxt))
+                        continue
+                    break
+                finally:
+                    r_probe.close()
+            checked = current
+        except web.Refused as e:
+            return outcome.failed("download_file", str(e), url=url)
+        except Exception:
+            # Transient probe error should still let download_file try checked public URL
+            pass
+
+        res = fc.download_file(checked, destination=dest, name=fname, overwrite=overwrite, timeout_s=120)
+        if not res.startswith("status=done"):
+            return res
+
+        # Verify saved file is not an HTML login/404 page pretending to be PDF/DOC/ZIP
+        m_p = _re.search(r'path="([^"]+)"|path=([^\s]+)', res)
+        saved_p = Path((m_p.group(1) or m_p.group(2))) if m_p else None
+        if saved_p is None or not saved_p.exists() or saved_p.stat().st_size <= 0:
+            return outcome.failed("download_file", "downloaded file could not be verified on disk", url=checked)
+
+        ext = saved_p.suffix.lower()
+        with saved_p.open("rb") as fh:
+            head = fh.read(512)
+        head_low = head.lstrip().lower()
+        if ext not in (".html", ".htm", ".txt") and (head_low.startswith(b"<!doctype html") or head_low.startswith(b"<html")):
+            saved_p.unlink(missing_ok=True)
+            return outcome.failed("download_file", f"URL returned an HTML page instead of {ext or 'file'} content (may require login/CAPTCHA)", url=checked)
+        if ext == ".pdf" and not head.startswith(b"%PDF-"):
+            saved_p.unlink(missing_ok=True)
+            return outcome.failed("download_file", "saved .pdf file failed %PDF- signature verification", url=checked)
+        if ext in (".zip", ".docx", ".xlsx", ".pptx") and not head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x01\x02")):
+            saved_p.unlink(missing_ok=True)
+            return outcome.failed("download_file", f"saved {ext} archive/document failed signature verification", url=checked)
+        return res

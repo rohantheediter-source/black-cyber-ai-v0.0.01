@@ -11,6 +11,7 @@
 # software with QPainter and posed with numpy, so the face costs no extra
 # package, no OpenGL and no GPU. Nothing below was added for it.
 PyQt6>=6.6,<7
+PyQt6-WebEngine>=6.10
 sounddevice>=0.4,<1
 numpy>=1.24,<3
 google-genai>=2.8.0,<3
@@ -83,6 +84,9 @@ wmi;        sys_platform == "win32"
 # screen_agent (to aim without a model call), the WhatsApp pair, and
 # game_updater (Steam's install dialog).
 pywinauto;  sys_platform == "win32"
+
+# ── Telegram 24/7 Intelligence Monitor ───────────────────────────────────────
+telethon>=1.36,<2
 
 # ── Documents, media & hardware readouts ──────────────────────────────────────
 # Also try/except-guarded at the point of use. They are declared because a

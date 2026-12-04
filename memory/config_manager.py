@@ -685,3 +685,105 @@ def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
 
     data["providers"] = block
     _write_config(data)
+
+
+# ── Real-time WhatsApp Call Assistance ───────────────────────────────────────
+WHATSAPP_CALL_MODES = ("copilot", "auto_responder", "screen_caller")
+
+
+def get_whatsapp_call_config() -> dict:
+    """Return sanitized WhatsApp real-time call assistance settings."""
+    raw = load_api_keys().get("whatsapp_call")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    mode = str(cfg.get("mode") or "copilot").strip().lower()
+    if mode not in WHATSAPP_CALL_MODES:
+        mode = "copilot"
+    return {
+        "enabled": bool(cfg.get("enabled", True)),
+        "auto_answer": bool(cfg.get("auto_answer", False)),
+        "mode": mode,
+        "loopback_device": str(cfg.get("loopback_device") or "").strip()[:160],
+        "call_output_device": str(cfg.get("call_output_device") or "").strip()[:160],
+        "capture_mic_during_call": bool(cfg.get("capture_mic_during_call", True)),
+        "persona": str(cfg.get("persona") or "").strip()[:400],
+    }
+
+
+@_locked
+def save_whatsapp_call_config(**fields) -> dict:
+    """Persist WhatsApp call assistance settings cleanly using atomic write."""
+    ensure_config_dir()
+    data = _read_for_write()
+    cur = get_whatsapp_call_config()
+
+    if "enabled" in fields and fields["enabled"] is not None:
+        cur["enabled"] = bool(fields["enabled"])
+    if "auto_answer" in fields and fields["auto_answer"] is not None:
+        cur["auto_answer"] = bool(fields["auto_answer"])
+    if "mode" in fields and fields["mode"] is not None:
+        mode = str(fields["mode"]).strip().lower()
+        if mode in WHATSAPP_CALL_MODES:
+            cur["mode"] = mode
+    if "loopback_device" in fields and fields["loopback_device"] is not None:
+        cur["loopback_device"] = str(fields["loopback_device"]).strip()[:160]
+    if "call_output_device" in fields and fields["call_output_device"] is not None:
+        cur["call_output_device"] = str(fields["call_output_device"]).strip()[:160]
+    if "capture_mic_during_call" in fields and fields["capture_mic_during_call"] is not None:
+        cur["capture_mic_during_call"] = bool(fields["capture_mic_during_call"])
+    if "persona" in fields and fields["persona"] is not None:
+        cur["persona"] = str(fields["persona"]).strip()[:400]
+
+    data["whatsapp_call"] = cur
+    _write_config(data)
+    return cur
+
+
+# ── Independent 24/7 Telegram Intelligence Monitor (non-secret preferences) ───
+# Secrets (api_id, api_hash, phone, session_string, IPC token) are stored
+# separately via Windows DPAPI in core/telegram/security.py — never here.
+
+def get_telegram_monitor_config() -> dict:
+    """Return non-secret Telegram monitor preferences (never hardcodes TXT paths)."""
+    raw = load_api_keys().get("telegram_monitor")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    return {
+        "enabled": bool(cfg.get("enabled", True)),
+        "auto_start": bool(cfg.get("auto_start", True)),
+        "txt_folder": str(cfg.get("txt_folder") or "").strip(),
+        "txt_filename": str(cfg.get("txt_filename") or "").strip(),
+        "github_txt_folder": str(cfg.get("github_txt_folder") or "").strip(),
+        "github_txt_filename": str(cfg.get("github_txt_filename") or "").strip(),
+        "gdrive_txt_folder": str(cfg.get("gdrive_txt_folder") or "").strip(),
+        "gdrive_txt_filename": str(cfg.get("gdrive_txt_filename") or "").strip(),
+    }
+
+
+@_locked
+def save_telegram_monitor_config(**fields) -> dict:
+    """Persist non-secret Telegram monitor settings atomically."""
+    ensure_config_dir()
+    data = _read_for_write()
+    cur = get_telegram_monitor_config()
+
+    if "enabled" in fields and fields["enabled"] is not None:
+        cur["enabled"] = bool(fields["enabled"])
+    if "auto_start" in fields and fields["auto_start"] is not None:
+        cur["auto_start"] = bool(fields["auto_start"])
+    if "txt_folder" in fields and fields["txt_folder"] is not None:
+        cur["txt_folder"] = str(fields["txt_folder"]).strip()
+    if "txt_filename" in fields and fields["txt_filename"] is not None:
+        cur["txt_filename"] = str(fields["txt_filename"]).strip()
+    if "github_txt_folder" in fields and fields["github_txt_folder"] is not None:
+        cur["github_txt_folder"] = str(fields["github_txt_folder"]).strip()
+    if "github_txt_filename" in fields and fields["github_txt_filename"] is not None:
+        cur["github_txt_filename"] = str(fields["github_txt_filename"]).strip()
+    if "gdrive_txt_folder" in fields and fields["gdrive_txt_folder"] is not None:
+        cur["gdrive_txt_folder"] = str(fields["gdrive_txt_folder"]).strip()
+    if "gdrive_txt_filename" in fields and fields["gdrive_txt_filename"] is not None:
+        cur["gdrive_txt_filename"] = str(fields["gdrive_txt_filename"]).strip()
+
+    data["telegram_monitor"] = cur
+    _write_config(data)
+    return cur
+
+

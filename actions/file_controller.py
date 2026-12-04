@@ -1,9 +1,16 @@
+import hashlib
+import mimetypes
 import os
-import shutil
 import platform
+import re
+import shutil
 import subprocess
-from pathlib import Path
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 from datetime import datetime
+from pathlib import Path
 
 from core import outcome
 
@@ -93,18 +100,48 @@ def _restore_from_trash(original: Path) -> str:
             f"automatically, but it is there and can be restored by hand.")
 
 
-_SAFE_ROOTS: list[Path] = [
-    Path.home(),
-]
+def _protected_system_roots() -> list[Path]:
+    """Core OS directories that must never be overwritten or deleted automatically."""
+    if _OS == "Windows":
+        windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+        sys_drive = Path(os.environ.get("SystemDrive", "C:") + "\\")
+        return [
+            windir,
+            sys_drive / "Program Files",
+            sys_drive / "Program Files (x86)",
+            sys_drive / "ProgramData" / "Microsoft",
+            sys_drive / "Recovery",
+            sys_drive / "System Volume Information",
+            sys_drive / "$Recycle.Bin",
+        ]
+    return [
+        Path("/System"), Path("/usr"), Path("/bin"), Path("/sbin"),
+        Path("/lib"), Path("/lib64"), Path("/etc"), Path("/boot"),
+        Path("/dev"), Path("/proc"), Path("/sys"),
+    ]
 
-def _is_safe_path(target: Path) -> bool:
-    """Is the given path inside _SAFE_ROOTS? If not, reject the operation."""
+
+def _is_bare_drive_root(resolved: Path) -> bool:
+    return resolved.parent == resolved
+
+
+def _is_safe_path(target: Path, *, write_op: bool = False) -> bool:
+    """Permit normal user operations across local drives/folders while protecting OS cores."""
     try:
+        raw_str = str(target)
+        if raw_str.startswith("\\\\.\\") or raw_str.startswith("\\\\?\\GLOBALROOT"):
+            return False
         resolved = target.resolve()
-        return any(
-            resolved == root.resolve() or resolved.is_relative_to(root.resolve())
-            for root in _SAFE_ROOTS
-        )
+        if write_op and _is_bare_drive_root(resolved):
+            return False
+        for sys_root in _protected_system_roots():
+            try:
+                sr = sys_root.resolve()
+                if resolved == sr or resolved.is_relative_to(sr):
+                    return False if write_op or resolved == sr else True
+            except Exception:
+                continue
+        return True
     except Exception:
         return False
 
@@ -230,12 +267,12 @@ def list_files(path: str = "desktop", show_hidden: bool = False) -> str:
 
 
 def open_folder(path: str = "downloads", name: str = "") -> str:
-    """Safely open a user folder inside Path.home() in the OS file manager."""
+    """Open any local user/drive folder in the OS file manager."""
     try:
-        base = _resolve_path(path or "home")
+        base = _resolve_path(path or "downloads")
         target = (base / name) if name else base
-        if not _is_safe_path(target):
-            return outcome.failed("open_folder", f"access denied outside home folder: {target}", path=str(target))
+        if not _is_safe_path(target, write_op=False):
+            return outcome.failed("open_folder", f"protected system path: {target}", path=str(target))
         if not target.exists():
             return outcome.failed("open_folder", f"folder not found: {target}", path=str(target))
         if not target.is_dir():
@@ -332,10 +369,10 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
             return f"Source not found: {src.name}"
         if dst is None:
             return "No destination specified."
-        if not _is_safe_path(src):
-            return f"Access denied (source): {src}"
-        if not _is_safe_path(dst):
-            return f"Access denied (destination): {dst}"
+        if not _is_safe_path(src, write_op=True):
+            return f"Protected system path (source): {src}"
+        if not _is_safe_path(dst, write_op=True):
+            return f"Protected system path (destination): {dst}"
 
         if dst.is_dir():
             dst = dst / src.name
@@ -361,10 +398,10 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
             return f"Source not found: {src.name}"
         if dst is None:
             return "No destination specified."
-        if not _is_safe_path(src):
-            return f"Access denied (source): {src}"
-        if not _is_safe_path(dst):
-            return f"Access denied (destination): {dst}"
+        if not _is_safe_path(src, write_op=True):
+            return f"Protected system path (source): {src}"
+        if not _is_safe_path(dst, write_op=True):
+            return f"Protected system path (destination): {dst}"
 
         if dst.is_dir():
             dst = dst / src.name
@@ -372,7 +409,7 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
         dst.parent.mkdir(parents=True, exist_ok=True)
 
         if src.is_dir():
-            shutil.copytree(str(src), str(dst))
+            shutil.copytree(str(src), str(dst), dirs_exist_ok=True)
         else:
             shutil.copy2(str(src), str(dst))
 
@@ -671,6 +708,347 @@ def get_file_info(path: str, name: str = "") -> str:
     except Exception as e:
         return f"Could not get file info: {e}"
 
+
+# ── Online File Downloads & General File Transfer / Archive Helpers ───────────
+
+_DOWNLOAD_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+def _sanitize_download_filename(name: str, fallback_ext: str = "") -> str:
+    raw = urllib.parse.unquote(str(name or "").strip())
+    raw = os.path.basename(raw.replace("\\", "/"))
+    raw = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw).strip(" .")
+    if not raw or raw in (".", ".."):
+        raw = f"download_{int(datetime.now().timestamp())}"
+    if fallback_ext and "." not in Path(raw).name:
+        ext = fallback_ext if fallback_ext.startswith(".") else f".{fallback_ext}"
+        raw = f"{raw}{ext}"
+    return raw[:180]
+
+
+def _normalize_download_url(url: str) -> str:
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    parsed = urllib.parse.urlparse(u)
+    host = (parsed.hostname or "").lower()
+    # Google Drive share link -> direct download URL
+    m_gd = re.search(r"/file/d/([a-zA-Z0-9_-]+)", parsed.path or "")
+    if "drive.google.com" in host and m_gd:
+        return f"https://drive.google.com/uc?export=download&id={m_gd.group(1)}"
+    # Dropbox ?dl=0 -> ?dl=1
+    if "dropbox.com" in host:
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        qs["dl"] = ["1"]
+        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(qs, doseq=True)))
+    return u
+
+
+def _filename_from_cd(header_val: str) -> str:
+    if not header_val:
+        return ""
+    m_ext = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)", header_val)
+    if m_ext:
+        return m_ext.group(1).strip().strip('"').strip("'")
+    m_std = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)', header_val)
+    if m_std:
+        return (m_std.group(1) or m_std.group(2) or "").strip().strip('"').strip("'")
+    return ""
+
+
+def _unique_dest_path(folder: Path, filename: str, overwrite: bool) -> Path:
+    candidate = folder / filename
+    if overwrite or not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    idx = 1
+    while candidate.exists():
+        candidate = folder / f"{stem} ({idx}){suffix}"
+        idx += 1
+    return candidate
+
+
+def download_file(
+    url: str,
+    destination: str = "downloads",
+    name: str = "",
+    *,
+    overwrite: bool = False,
+    timeout_s: int = 120,
+) -> str:
+    """Download a file from any http(s) website or online source into a local folder."""
+    raw_url = str(url or "").strip()
+    if not raw_url:
+        return outcome.failed("file_download", "No download URL was provided.")
+    norm_url = _normalize_download_url(raw_url)
+    parsed = urllib.parse.urlparse(norm_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return outcome.failed("file_download", f"Unsupported or invalid URL: {raw_url}")
+
+    dest_dir = _resolve_path(destination or "downloads")
+    if dest_dir.exists() and dest_dir.is_file():
+        if not name:
+            name = dest_dir.name
+        dest_dir = dest_dir.parent
+    if not _is_safe_path(dest_dir / "probe.tmp", write_op=True):
+        return outcome.failed("file_download", f"Protected system destination cannot be written: {dest_dir}")
+
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        return outcome.failed("file_download", f"Could not create destination folder '{dest_dir}': {exc}")
+
+    req = urllib.request.Request(
+        norm_url,
+        headers={"User-Agent": _DOWNLOAD_UA, "Accept": "*/*"},
+        method="GET",
+    )
+    tmp_path: Path | None = None
+    _host = (parsed.hostname or "").lower()
+    _open_fn = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        if _host in ("127.0.0.1", "localhost", "::1")
+        else urllib.request.urlopen
+    )
+    try:
+        with _open_fn(req, timeout=max(5, int(timeout_s or 120))) as resp:
+            status = getattr(resp, "status", 200) or 200
+            if int(status) >= 400:
+                return outcome.failed("file_download", f"HTTP {status} error fetching {norm_url}")
+            final_url = resp.geturl() or norm_url
+            cd = resp.headers.get("Content-Disposition", "") if getattr(resp, "headers", None) else ""
+            ctype = (resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else "").split(";")[0].strip()
+
+            chosen_name = name.strip()
+            if not chosen_name:
+                chosen_name = _filename_from_cd(cd)
+            if not chosen_name:
+                url_path_name = Path(urllib.parse.urlparse(final_url).path).name
+                if url_path_name:
+                    chosen_name = url_path_name
+            guessed_ext = mimetypes.guess_extension(ctype) if ctype and ctype != "application/octet-stream" else ""
+            safe_name = _sanitize_download_filename(chosen_name, fallback_ext=guessed_ext or "")
+
+            final_path = _unique_dest_path(dest_dir, safe_name, overwrite=overwrite)
+            tmp_path = dest_dir / f".{safe_name}.{os.getpid()}.part"
+
+            digest = hashlib.sha256()
+            total_bytes = 0
+            with open(tmp_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    digest.update(chunk)
+                    total_bytes += len(chunk)
+
+            if total_bytes == 0:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return outcome.failed("file_download", f"Remote URL returned 0 bytes: {final_url}")
+
+            os.replace(tmp_path, final_path)
+            tmp_path = None
+
+            saved_resolved = final_path.resolve()
+            push_undo(f"downloaded {saved_resolved.name}", _undo_create(saved_resolved))
+            return outcome.done(
+                "file_download",
+                url=final_url,
+                filename=saved_resolved.name,
+                path=str(saved_resolved),
+                folder=str(saved_resolved.parent),
+                size_bytes=total_bytes,
+                size_human=_format_size(total_bytes),
+                content_type=ctype or "application/octet-stream",
+                sha256=digest.hexdigest(),
+                verified=saved_resolved.exists() and saved_resolved.stat().st_size == total_bytes,
+            )
+    except urllib.error.HTTPError as exc:
+        return outcome.failed("file_download", f"HTTP {exc.code} downloading {norm_url}: {exc.reason}")
+    except Exception as exc:
+        return outcome.failed("file_download", f"Download failed for {norm_url}: {exc}")
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def transfer_files(
+    path: str,
+    destination: str = "",
+    *,
+    name: str = "",
+    extension: str = "",
+    pattern: str = "",
+    mode: str = "copy",
+    overwrite: bool = False,
+) -> str:
+    """Copy or move single files, matched files (by extension/glob), or entire folders."""
+    src_base = _resolve_path(path)
+    src = (src_base / name) if name else src_base
+    if not _is_safe_path(src, write_op=(mode == "move")):
+        return outcome.failed("file_transfer", f"Protected system source path: {src}")
+    if not destination:
+        return outcome.failed("file_transfer", "No destination folder specified.")
+    dst_dir = _resolve_path(destination)
+    if not _is_safe_path(dst_dir, write_op=True):
+        return outcome.failed("file_transfer", f"Protected system destination path: {dst_dir}")
+    if not src.exists():
+        return outcome.failed("file_transfer", f"Source does not exist: {src}")
+
+    op_mode = str(mode or "copy").strip().lower()
+    if op_mode not in ("copy", "move"):
+        op_mode = "copy"
+
+    # Single file or folder transfer when no filter specified
+    if not extension and not pattern:
+        if op_mode == "move":
+            msg = move_file(str(src), destination=str(dst_dir))
+            ok = msg.startswith("Moved:")
+            return outcome.done("file_transfer", mode="move", detail=msg, destination=str(dst_dir), verified=ok) if ok else outcome.failed("file_transfer", msg)
+        msg = copy_file(str(src), destination=str(dst_dir))
+        ok = msg.startswith("Copied:")
+        return outcome.done("file_transfer", mode="copy", detail=msg, destination=str(dst_dir), verified=ok) if ok else outcome.failed("file_transfer", msg)
+
+    # Filtered batch transfer from source directory
+    if not src.is_dir():
+        return outcome.failed("file_transfer", f"Source must be a directory for extension/pattern filtering: {src}")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    ext_norm = extension.lower().strip()
+    if ext_norm and not ext_norm.startswith("."):
+        ext_norm = f".{ext_norm}"
+    glob_pat = pattern.strip() or "*"
+
+    transferred = 0
+    bytes_total = 0
+    for item in sorted(src.glob(glob_pat)):
+        if not item.is_file():
+            continue
+        if ext_norm and item.suffix.lower() != ext_norm:
+            continue
+        target_file = _unique_dest_path(dst_dir, item.name, overwrite=overwrite)
+        if op_mode == "move":
+            shutil.move(str(item), str(target_file))
+        else:
+            shutil.copy2(str(item), str(target_file))
+        transferred += 1
+        try:
+            bytes_total += target_file.stat().st_size
+        except Exception:
+            pass
+
+    if transferred == 0:
+        return outcome.failed("file_transfer", f"No matching files found in {src}")
+    return outcome.done(
+        "file_transfer",
+        mode=op_mode,
+        files_transferred=transferred,
+        total_size=_format_size(bytes_total),
+        source=str(src),
+        destination=str(dst_dir),
+        verified=True,
+    )
+
+
+def extract_archive(path: str, name: str = "", destination: str = "") -> str:
+    """Safely extract a .zip archive into a local folder with Zip-Slip protection."""
+    base = _resolve_path(path)
+    src = (base / name) if name else base
+    if not _is_safe_path(src, write_op=False):
+        return outcome.failed("extract_archive", f"Protected source path: {src}")
+    if not src.exists() or not src.is_file():
+        return outcome.failed("extract_archive", f"Archive not found: {src}")
+    if not zipfile.is_zipfile(src):
+        return outcome.failed("extract_archive", f"Only valid .zip archives are supported right now: {src.name}")
+
+    dest_dir = _resolve_path(destination) if destination else (src.parent / src.stem)
+    if not _is_safe_path(dest_dir, write_op=True):
+        return outcome.failed("extract_archive", f"Protected destination path: {dest_dir}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+
+    extracted = 0
+    try:
+        with zipfile.ZipFile(src, "r") as zf:
+            for member in zf.infolist():
+                out_path = (dest_resolved / member.filename).resolve()
+                if out_path != dest_resolved and not out_path.is_relative_to(dest_resolved):
+                    return outcome.failed("extract_archive", f"Blocked unsafe archive path traversal entry: {member.filename}")
+                if member.is_dir():
+                    out_path.mkdir(parents=True, exist_ok=True)
+                    continue
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as zsrc, open(out_path, "wb") as zdst:
+                    shutil.copyfileobj(zsrc, zdst)
+                extracted += 1
+        return outcome.done(
+            "extract_archive",
+            archive=src.name,
+            destination=str(dest_resolved),
+            files_extracted=extracted,
+            verified=True,
+        )
+    except Exception as exc:
+        return outcome.failed("extract_archive", f"Could not extract {src.name}: {exc}")
+
+
+def compress_path(path: str, name: str = "", destination: str = "", new_name: str = "") -> str:
+    """Compress a file or folder into a .zip archive inside a local destination folder."""
+    base = _resolve_path(path)
+    src = (base / name) if name else base
+    if not _is_safe_path(src, write_op=False):
+        return outcome.failed("compress_path", f"Protected source path: {src}")
+    if not src.exists():
+        return outcome.failed("compress_path", f"Source not found: {src}")
+
+    zip_name = _sanitize_download_filename(new_name or f"{src.stem}.zip", fallback_ext=".zip")
+    if not zip_name.lower().endswith(".zip"):
+        zip_name += ".zip"
+    if destination:
+        dst_path = _resolve_path(destination)
+        if dst_path.suffix.lower() == ".zip":
+            archive_path = dst_path
+        else:
+            archive_path = dst_path / zip_name
+    else:
+        archive_path = src.parent / zip_name
+
+    if not _is_safe_path(archive_path, write_op=True):
+        return outcome.failed("compress_path", f"Protected archive destination: {archive_path}")
+
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    try:
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if src.is_file():
+                zf.write(src, arcname=src.name)
+                count = 1
+            else:
+                for item in src.rglob("*"):
+                    if item.is_file():
+                        zf.write(item, arcname=str(item.relative_to(src.parent)))
+                        count += 1
+        push_undo(f"compressed {archive_path.name}", _undo_create(archive_path.resolve()))
+        return outcome.done(
+            "compress_path",
+            archive=str(archive_path.resolve()),
+            files_archived=count,
+            size=_format_size(archive_path.stat().st_size),
+            verified=archive_path.exists(),
+        )
+    except Exception as exc:
+        return outcome.failed("compress_path", f"Could not create zip archive: {exc}")
+
 def file_controller(
     parameters: dict = None,
     response=None,
@@ -743,6 +1121,41 @@ def file_controller(
         elif action == "info":
             return get_file_info(path, name=name)
 
+        elif action in ("download", "download_url", "fetch_url", "save_url"):
+            return download_file(
+                url=params.get("url") or params.get("source") or "",
+                destination=params.get("destination") or params.get("path") or "downloads",
+                name=name or params.get("new_name", ""),
+                overwrite=bool(params.get("overwrite", False)),
+                timeout_s=int(params.get("timeout", 120) or 120),
+            )
+
+        elif action in ("transfer", "transfer_files"):
+            return transfer_files(
+                path=path,
+                destination=params.get("destination", ""),
+                name=name,
+                extension=params.get("extension", ""),
+                pattern=params.get("pattern", ""),
+                mode=params.get("mode", "copy"),
+                overwrite=bool(params.get("overwrite", False)),
+            )
+
+        elif action in ("extract", "unzip"):
+            return extract_archive(
+                path=path,
+                name=name,
+                destination=params.get("destination", ""),
+            )
+
+        elif action in ("compress", "zip"):
+            return compress_path(
+                path=path,
+                name=name,
+                destination=params.get("destination", ""),
+                new_name=params.get("new_name", ""),
+            )
+
         else:
             return f"Unknown action: '{action}'"
 
@@ -753,25 +1166,41 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages and opens files and folders inside the user's home directory: open_folder (Downloads, Desktop, Documents, Pictures, Music, Videos, Home), list, create, delete, move, copy, rename, read, write, find, disk usage.",
+    "description": (
+        "Authorized local file manager, file transfer engine, and universal online downloader. "
+        "Download files from ANY HTTP/HTTPS website or online source and save them into any local folder "
+        "(action='download', url=..., destination=..., name=...). Also performs all normal file transfer "
+        "and folder management across local drives and user folders (Desktop, Downloads, Documents, "
+        "custom paths like D:\\Projects): open_folder, list, create_file, create_folder, move, copy, "
+        "transfer, rename, read, write, find, largest, disk_usage, organize_desktop, info, extract (unzip), "
+        "compress (zip), and delete (to Recycle Bin)."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "open_folder | list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
+                "description": (
+                    "download | transfer | extract | compress | open_folder | list | create_file | "
+                    "create_folder | delete | move | copy | rename | read | write | find | largest | "
+                    "disk_usage | organize_desktop | info"
+                )
+            },
+            "url": {
+                "type": "STRING",
+                "description": "Website or direct online file URL to download from (http/https)"
             },
             "path": {
                 "type": "STRING",
-                "description": "File/folder path or shortcut: desktop, downloads, documents, pictures, music, videos, home"
+                "description": "Local file/folder path or shortcut: desktop, downloads, documents, pictures, music, videos, home, or any local drive path"
             },
             "destination": {
                 "type": "STRING",
-                "description": "Destination path for move/copy"
+                "description": "Destination local folder path for download, move, copy, transfer, extract, or compress"
             },
             "new_name": {
                 "type": "STRING",
-                "description": "New name for rename"
+                "description": "New name for rename or output archive name"
             },
             "content": {
                 "type": "STRING",
@@ -779,11 +1208,23 @@ TOOL = {
             },
             "name": {
                 "type": "STRING",
-                "description": "File name to search for"
+                "description": "File name to create, target, download as, or search for"
             },
             "extension": {
                 "type": "STRING",
-                "description": "File extension to search (e.g. .pdf)"
+                "description": "File extension to search or batch-transfer (e.g. .pdf)"
+            },
+            "pattern": {
+                "type": "STRING",
+                "description": "Optional filename glob pattern for transfer (e.g. *.pdf)"
+            },
+            "mode": {
+                "type": "STRING",
+                "description": "Transfer mode: copy | move (default copy)"
+            },
+            "overwrite": {
+                "type": "BOOLEAN",
+                "description": "Overwrite existing file when downloading/transferring (default false)"
             },
             "count": {
                 "type": "INTEGER",

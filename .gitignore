@@ -43,8 +43,12 @@ ENV/
 Thumbs.db
 desktop.ini
 
-# ── Runtime output ────────────────────────────────────────────────────────────
+# ── Runtime output & local packaging ──────────────────────────────────────────
 *.log
 logs/
 downloads/
 screenshots/
+dist_new/
+reports/
+uploads/
+memory/tasks/

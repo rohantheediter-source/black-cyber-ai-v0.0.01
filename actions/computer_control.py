@@ -1,6 +1,9 @@
 #computer_control.py
+import ctypes
+from ctypes import wintypes
 import io
 import json
+import os
 import platform
 import re
 import string
@@ -173,25 +176,145 @@ def _user_profile() -> dict:
         pass
     return {}
 
+def _win_send_unicode_text(text: str) -> None:
+    """Type arbitrary UTF-16 text on Windows via SendInput KEYEVENTF_UNICODE."""
+    if not text:
+        return
+
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    VK_RETURN = 0x0D
+    VK_TAB = 0x09
+
+    # Match Win32 INPUT union layout on 32/64-bit Windows (MOUSEINPUT is largest at 32/24 bytes)
+    ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", wintypes.DWORD),
+            ("wParamL", wintypes.WORD),
+            ("wParamR", wintypes.WORD),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+    events: list[INPUT] = []
+    norm = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    for ch in norm:
+        if ch == "\n":
+            events.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(
+                ki=KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=0, time=0, dwExtraInfo=0))))
+            events.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(
+                ki=KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))))
+            continue
+        if ch == "\t":
+            events.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(
+                ki=KEYBDINPUT(wVk=VK_TAB, wScan=0, dwFlags=0, time=0, dwExtraInfo=0))))
+            events.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(
+                ki=KEYBDINPUT(wVk=VK_TAB, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))))
+            continue
+        encoded = ch.encode("utf-16-le")
+        for idx in range(0, len(encoded), 2):
+            code = int.from_bytes(encoded[idx:idx + 2], "little")
+            events.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(
+                ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0))))
+            events.append(INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(
+                ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0))))
+
+    if not events:
+        return
+    arr = (INPUT * len(events))(*events)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    sent = user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+    if sent == 0:
+        err = ctypes.get_last_error()
+        raise RuntimeError(f"SendInput typed 0/{len(events)} events (winerror={err}; foreground window may be elevated)")
+
+
+def _normalize_key(key: str) -> str:
+    k = str(key or "").strip().lower().replace("-", "").replace(" ", "")
+    os_name = _get_os()
+    aliases = {
+        "control": "ctrl",
+        "ctrlleft": "ctrlleft",
+        "ctrlright": "ctrlright",
+        "return": "enter",
+        "escape": "esc",
+        "del": "delete",
+        "spacebar": "space",
+        "back": "backspace",
+        "pgup": "pageup",
+        "pgdn": "pagedown",
+        "caps": "capslock",
+        "windows": "win" if os_name == "windows" else "super",
+        "super": "win" if os_name == "windows" else "super",
+        "meta": "win" if os_name == "windows" else ("command" if os_name == "mac" else "super"),
+        "cmd": "command" if os_name == "mac" else "win",
+        "command": "command" if os_name == "mac" else "win",
+    }
+    return aliases.get(k, str(key or "").strip().lower())
+
+
 def _type(text: str, interval: float = 0.03) -> str:
+    text = str(text or "")
+    if not text:
+        return "Typed: (empty)"
+    time.sleep(0.15)
+    if platform.system() == "Windows":
+        _win_send_unicode_text(text)
+        return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
     _require_pyautogui()
-    time.sleep(0.3)
+    if (not text.isascii() or "\n" in text) and _require_pyperclip():
+        pyperclip.copy(text)
+        time.sleep(0.08)
+        paste_key = "command" if _get_os() == "mac" else "ctrl"
+        pyautogui.hotkey(paste_key, "v")
+        return f"Typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
     pyautogui.typewrite(text, interval=interval)
     return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
 def _smart_type(text: str, clear_first: bool = True) -> str:
     _require_pyautogui()
+    text = str(text or "")
     if clear_first:
         _clear_field()
         time.sleep(0.1)
 
-    if len(text) > 20 and _require_pyperclip():
+    if (len(text) > 20 or not text.isascii() or "\n" in text) and _require_pyperclip():
         pyperclip.copy(text)
         time.sleep(0.1)
         paste_key = "command" if _get_os() == "mac" else "ctrl"
         pyautogui.hotkey(paste_key, "v")
         return f"Smart-typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
+
+    if platform.system() == "Windows":
+        _win_send_unicode_text(text)
+        return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
     pyautogui.typewrite(text, interval=0.04)
     return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
@@ -208,14 +331,18 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
 
 def _hotkey(*keys) -> str:
     _require_pyautogui()
-    pyautogui.hotkey(*keys)
-    return f"Hotkey: {'+'.join(keys)}"
+    norm = [_normalize_key(k) for k in keys if str(k or "").strip()]
+    if not norm:
+        raise ValueError("No keys specified for hotkey")
+    pyautogui.hotkey(*norm)
+    return f"Hotkey: {'+'.join(norm)}"
 
 
 def _press(key: str) -> str:
     _require_pyautogui()
-    pyautogui.press(key)
-    return f"Pressed: {key}"
+    norm = _normalize_key(key)
+    pyautogui.press(norm)
+    return f"Pressed: {norm}"
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
@@ -298,12 +425,61 @@ def _focus_window(title: str) -> str:
     os_name = _get_os()
 
     if os_name == "windows":
+        # Direct Win32 window-title enumeration avoids slow PowerShell startup timeouts.
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            own_pids = appidentity._ancestor_pids()
+            q_low = query.lower()
+            candidates: list[tuple[int, int, str]] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _enum_cb(hwnd, _lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title_txt = buf.value.strip()
+                if not title_txt or q_low not in title_txt.lower():
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if int(pid.value) in own_pids:
+                    return True
+                rank = 0 if title_txt.lower() == q_low else (1 if title_txt.lower().startswith(q_low) else 2)
+                candidates.append((rank, int(hwnd), title_txt))
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+            candidates.sort(key=lambda item: item[0])
+
+            for _rank, hwnd, title_txt in candidates[:5]:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                if user32.SetForegroundWindow(hwnd):
+                    return outcome.done("focus_window", target=query, switched_to=title_txt, verified=True)
+                fore = user32.GetForegroundWindow()
+                their = user32.GetWindowThreadProcessId(fore, None) if fore else 0
+                ours = kernel32.GetCurrentThreadId()
+                if their and their != ours and user32.AttachThreadInput(ours, their, True):
+                    try:
+                        user32.BringWindowToTop(hwnd)
+                        if user32.SetForegroundWindow(hwnd):
+                            return outcome.done("focus_window", target=query, switched_to=title_txt, verified=True)
+                    finally:
+                        user32.AttachThreadInput(ours, their, False)
+        except Exception:
+            pass
+
         try:
             safe_title = query.replace("'", "''")
             script = f"(New-Object -ComObject WScript.Shell).AppActivate('{safe_title}')"
             res = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, text=True, timeout=5, **_WIN_HIDE,
+                capture_output=True, text=True, timeout=8, **_WIN_HIDE,
             )
             if (res.stdout or "").strip().lower() == "true":
                 time.sleep(0.2)
@@ -625,10 +801,10 @@ def computer_control(
 
     try:
 
-        if action == "type":
+        if action in ("type", "type_text", "write"):
             return _type(params.get("text", ""))
 
-        if action == "smart_type":
+        if action in ("smart_type", "type,smart_type"):
             return _smart_type(
                 params.get("text", ""),
                 clear_first=params.get("clear_first", True),
@@ -652,13 +828,14 @@ def computer_control(
                 int(params.get("x2", 0)), int(params.get("y2", 0)),
             )
 
-        if action == "hotkey":
-            raw  = params.get("keys", "")
+        if action in ("hotkey", "shortcut", "combo"):
+            raw  = params.get("keys") or params.get("key") or ""
             keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
             return _hotkey(*keys)
 
-        if action == "press":
-            return _press(params.get("key", "enter"))
+        if action in ("press", "key", "press_key"):
+            key_val = params.get("key") or params.get("keys") or params.get("text") or "enter"
+            return _press(str(key_val))
 
         if action == "scroll":
             return _scroll(
@@ -720,6 +897,18 @@ def computer_control(
                 value = _random_data(field)
                 print(f"[ComputerControl] ⚠️ No '{field}' in memory, using random: {value}")
             return value
+
+        # Route OS setting actions (e.g. task_manager, lock_screen, volume_up)
+        # if the model accidentally dispatched them via computer_control.
+        from actions import computer_settings as _cs
+        norm_cs = action.replace(" ", "_").replace("-", "_")
+        norm_cs = _cs._ACTION_SYNONYMS.get(norm_cs, norm_cs)
+        if norm_cs in _cs.ACTION_MAP or norm_cs in _cs._VALUE_ACTIONS or norm_cs in ("volume_set", "brightness_set"):
+            forwarded = dict(params)
+            forwarded["action"] = norm_cs
+            return _cs.computer_settings(
+                forwarded, response=response, player=player, session_memory=session_memory,
+            )
 
         return f"Unknown action: '{action}'"
 

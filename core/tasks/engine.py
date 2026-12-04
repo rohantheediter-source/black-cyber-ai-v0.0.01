@@ -302,9 +302,17 @@ class TaskEngine:
         lines = [f"You are Black Cyber AI (BCAI), a personal AI assistant ({ctx['assistant_name']}), working on a task in the background: the "
                  f"same assistant the user talks to, doing a longer piece of work while the "
                  f"conversation carries on. The user will read or hear the result when you finish.",
-                 "", f"[YOUR ROLE: {profile.title}]", profile.instructions.strip(), _WORKER_RULES,
-                 f"[NOW] {(ctx.get('now') or datetime.now()).strftime('%A %d %B %Y, %H:%M')} "
-                 f"(the user's local time)"]
+                 "", f"[YOUR ROLE: {profile.title}]", profile.instructions.strip(), _WORKER_RULES]
+        if "download_file" in (getattr(profile, "tools", None) or ()):
+            lines.append(
+                "[AUTHORIZED FILE RESEARCH & DOWNLOAD] For this agent profile, you ARE explicitly "
+                "authorized to call `download_file` to save verified public downloads directly into "
+                "the exact local destination folder requested by the user, and report all exact saved file paths."
+            )
+        lines.append(
+            f"[NOW] {(ctx.get('now') or datetime.now()).strftime('%A %d %B %Y, %H:%M')} "
+            f"(the user's local time)"
+        )
         if ctx.get("user_name"):
             lines.append(f"[USER] Call the user {ctx['user_name']}.")
         if ctx.get("language"):

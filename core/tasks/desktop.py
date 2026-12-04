@@ -90,13 +90,25 @@ def _notify(event: str, task: dict | None, text: str) -> None:
         _call("show_content", "BACKGROUND TASK", body[:4000])
         if deliver == "voice":
             from core import outcome
-            _call("request_say",
-                  "[BACKGROUND TASK FINISHED] A task the user gave you earlier is done: "
-                  f"'{(task.get('task') or '')[:200]}'. Tell the user in one or two sentences "
-                  "what came of it — the headline, not the whole result — and that the full "
-                  "result is on the screen and saved as a report. Speak in the user's language. "
-                  "Do not call any tool for this.\n"
-                  + outcome.untrusted("task-result", (task.get("result") or "")[:3000]))
+            if task.get("agent") == "file_researcher":
+                instr = (
+                    "[BACKGROUND DOWNLOAD FINISHED] Your file research and download task completed: "
+                    f"'{(task.get('task') or '')[:200]}'. Notify the user clearly in their language "
+                    "and state the exact saved file path(s) from the result below (or clearly state "
+                    "what failed if no file was saved). Never invent a file path not shown below. "
+                    "Do not call any tool for this.\n"
+                    + outcome.untrusted("task-result", (task.get("result") or "")[:3500])
+                )
+            else:
+                instr = (
+                    "[BACKGROUND TASK FINISHED] A task the user gave you earlier is done: "
+                    f"'{(task.get('task') or '')[:200]}'. Tell the user in one or two sentences "
+                    "what came of it — the headline, not the whole result — and that the full "
+                    "result is on the screen and saved as a report. Speak in the user's language. "
+                    "Do not call any tool for this.\n"
+                    + outcome.untrusted("task-result", (task.get("result") or "")[:3000])
+                )
+            _call("request_say", instr)
     elif event == "failed":
         _call("write_log", f"ERR: Background task failed — {title}: {(task.get('error') or '')[:160]}")
         if deliver != "silent":

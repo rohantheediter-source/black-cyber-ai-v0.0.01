@@ -41,6 +41,7 @@ except Exception:
 
 BASE_DIR    = Path(__file__).resolve().parent.parent
 STATIC_DIR  = Path(__file__).parent / "static"
+WEB_DIST_DIR = Path(__file__).parent / "web_dist"
 # The port people TYPE, and the port the app actually runs on.
 #
 # They are not the same, and that is the fix for the most confusing failure
@@ -728,6 +729,8 @@ class DashboardServer:
         self._token_keys: dict[str, str]  = {}   # auth_token → session_key
         self._aes_cache:  dict[str, bytes]= {}   # session_key → AES bytes
         self._clients: set[WebSocket]     = set()
+        self._avatar_clients: set[WebSocket] = set()
+        self._speaker_clients: set[WebSocket] = set()
         self._history: list[dict]         = []
         self._command_queue               = asyncio.Queue()
         self._wake_callback               = None
@@ -735,8 +738,13 @@ class DashboardServer:
         self._pending_keys: dict[str, float] = {}
         self._throttle                    = _Throttle()
         self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
+        self._desktop_tokens: set[str]    = set()    # in-process embedded QWebEngineView tokens
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
         self._uploads_dir                 = UPLOADS_DIR
+        self._confirm_state: dict | None  = None
+        self._quiz_state: dict | None     = None
+        self._media_state: dict           = {"kind": "", "position": 0.0, "duration": 0.0, "paused": False}
+        self._media_files: dict[str, str] = {}       # ephemeral media_id -> local file path
         # Set by serve() when the port could not be taken, so the UI can say
         # why the QR code leads nowhere instead of showing it regardless.
         self._bind_error: str = ""
@@ -754,6 +762,81 @@ class DashboardServer:
         if loop is not None:
             self._loop = loop
 
+    def issue_desktop_token(self) -> str:
+        """Mint an in-process bearer token for the embedded PyQt6 desktop webview."""
+        tok = secrets.token_urlsafe(32)
+        self._tokens[tok] = time.time()
+        self._token_keys[tok] = "DESKTOP_LOOPBACK"
+        self._desktop_tokens.add(tok)
+        return tok
+
+    def register_media_file(self, path: str) -> str:
+        """Register an explicitly displayed local image/media file and return an ephemeral id."""
+        mid = secrets.token_urlsafe(12)
+        self._media_files[mid] = str(path)
+        if len(self._media_files) > 32:
+            oldest = next(iter(self._media_files))
+            self._media_files.pop(oldest, None)
+        return mid
+
+    def has_avatar_clients(self) -> bool:
+        """True when at least one desktop client is listening on /ws/avatar."""
+        return bool(self._avatar_clients)
+
+    def has_speaker_clients(self) -> bool:
+        """True when at least one remote client is listening on /ws/phone-speaker."""
+        return bool(self._speaker_clients)
+
+    def _schedule_loop_coro(self, coro) -> None:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            coro.close()
+            return
+        try:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                loop.create_task(coro)
+            else:
+                asyncio.run_coroutine_threadsafe(coro, loop)
+        except Exception:
+            try:
+                coro.close()
+            except Exception:
+                pass
+
+    def broadcast_speaker_pcm_threadsafe(self, pcm_bytes: bytes) -> None:
+        """Stream assistant 24kHz Int16 PCM chunks to connected /ws/phone-speaker clients."""
+        if not pcm_bytes or not self._speaker_clients:
+            return
+        self._schedule_loop_coro(self.broadcast_speaker_pcm(pcm_bytes))
+
+    async def broadcast_speaker_pcm(self, pcm_bytes: bytes) -> None:
+        dead: set[WebSocket] = set()
+        for ws in list(self._speaker_clients):
+            try:
+                await ws.send_bytes(pcm_bytes)
+            except Exception:
+                dead.add(ws)
+        self._speaker_clients -= dead
+
+    def broadcast_speaker_control_threadsafe(self, msg: dict) -> None:
+        """Send JSON control events (e.g. interrupt) to /ws/phone-speaker clients."""
+        if not msg or not self._speaker_clients:
+            return
+        self._schedule_loop_coro(self.broadcast_speaker_control(msg))
+
+    async def broadcast_speaker_control(self, msg: dict) -> None:
+        dead: set[WebSocket] = set()
+        for ws in list(self._speaker_clients):
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                dead.add(ws)
+        self._speaker_clients -= dead
+
     def broadcast_threadsafe(self, msg: dict) -> None:
         """Emit a WebSocket broadcast safely from any worker or UI thread."""
         loop = self._loop
@@ -762,6 +845,25 @@ class DashboardServer:
                 asyncio.run_coroutine_threadsafe(self.broadcast(msg), loop)
             except Exception:
                 pass
+
+    def broadcast_avatar_frame_threadsafe(self, frame_bytes: bytes) -> None:
+        """Stream an encoded HoloAvatar frame to active /ws/avatar clients."""
+        loop = self._loop
+        if not frame_bytes or loop is None or not loop.is_running() or not self._avatar_clients:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self.broadcast_avatar_frame(frame_bytes), loop)
+        except Exception:
+            pass
+
+    async def broadcast_avatar_frame(self, frame_bytes: bytes) -> None:
+        dead: set[WebSocket] = set()
+        for ws in list(self._avatar_clients):
+            try:
+                await ws.send_bytes(frame_bytes)
+            except Exception:
+                dead.add(ws)
+        self._avatar_clients -= dead
 
     # ── one-time key management ───────────────────────────────────────────
 
@@ -852,9 +954,15 @@ class DashboardServer:
     # ── broadcast ────────────────────────────────────────────────────────
 
     async def broadcast(self, msg: dict) -> None:
-        self._history.append(msg)
-        if len(self._history) > 300:
-            self._history = self._history[-300:]
+        typ = str(msg.get("type") or "")
+        if typ in ("confirm_hide", "confirm_request"):
+            self._history = [h for h in self._history if h.get("type") != "confirm_request"]
+        if typ in ("quiz_hide", "quiz"):
+            self._history = [h for h in self._history if h.get("type") != "quiz"]
+        if typ not in ("audio_level", "camera_frame", "visemes", "glance", "confirm_hide", "quiz_hide"):
+            self._history.append(msg)
+            if len(self._history) > 300:
+                self._history = self._history[-300:]
         dead: set[WebSocket] = set()
         for ws in list(self._clients):
             try:
@@ -875,7 +983,16 @@ class DashboardServer:
                     "http://localhost:5173",
                     "http://127.0.0.1:4173",
                     "http://localhost:4173",
+                    "http://localhost",
+                    "https://localhost",
+                    "capacitor://localhost",
+                    "ionic://localhost",
+                    f"http://127.0.0.1:{PORT}",
+                    f"http://localhost:{PORT}",
+                    f"https://127.0.0.1:{SECURE_PORT}",
+                    f"https://localhost:{SECURE_PORT}",
                 ],
+                allow_origin_regex=r"^(https?|capacitor|ionic)://(localhost|127\.0\.0\.1)(:\d+)?$",
                 allow_credentials=True,
                 allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                 allow_headers=["Authorization", "Content-Type"],
@@ -889,6 +1006,8 @@ class DashboardServer:
             issued = self._tokens.get(tok)
             if issued is None:
                 return False
+            if tok in self._desktop_tokens:
+                return True
             if time.time() - issued > _TOKEN_TTL_SECONDS:
                 self._tokens.pop(tok, None)
                 self._token_keys.pop(tok, None)
@@ -903,12 +1022,46 @@ class DashboardServer:
             """The client address a throttle counts against."""
             return (getattr(getattr(req, "client", None), "host", "") or "unknown")
 
+        def _serve_desktop_index():
+            idx = WEB_DIST_DIR / "index.html"
+            if not idx.exists():
+                return HTMLResponse(
+                    "<html><body style='background:#020817;color:#8ffcff;font-family:sans-serif;padding:32px'>"
+                    "<h2>Black Cyber AI Desktop Web UI Not Built</h2>"
+                    "<p>Expected built bundle at <code>dashboard/web_dist/index.html</code>.</p>"
+                    "</body></html>",
+                    status_code=503,
+                )
+            return FileResponse(str(idx), media_type="text/html", headers={"Cache-Control": "no-store"})
+
+        @app.get("/desktop")
+        async def desktop_index():
+            return _serve_desktop_index()
+
+        @app.get("/assets/{file_path:path}")
+        async def desktop_asset(file_path: str):
+            base = (WEB_DIST_DIR / "assets").resolve()
+            target = (base / file_path).resolve()
+            if not target.is_relative_to(base) or not target.is_file():
+                return JSONResponse({"error": "Not found"}, status_code=404)
+            return FileResponse(str(target))
+
+        @app.get("/desktop-assets/{file_path:path}")
+        async def desktop_public_asset(file_path: str):
+            base = WEB_DIST_DIR.resolve()
+            target = (base / file_path).resolve()
+            if not target.is_relative_to(base) or not target.is_file():
+                return JSONResponse({"error": "Not found"}, status_code=404)
+            return FileResponse(str(target))
+
         @app.get("/login", response_class=HTMLResponse)
         async def login_page():
             return HTMLResponse(self._login_html)
 
         @app.get("/", response_class=HTMLResponse)
-        async def index():
+        async def index(desktop: int = 0):
+            if desktop == 1 and (WEB_DIST_DIR / "index.html").exists():
+                return _serve_desktop_index()
             # Auth is handled client-side via sessionStorage bearer token.
             # Server-side header auth can't work here because browser navigations
             # don't send custom headers (location.href doesn't carry Authorization).
@@ -1191,6 +1344,41 @@ class DashboardServer:
                 return JSONResponse({"error": "Not found"}, status_code=404)
             return FileResponse(str(path), filename=safe)
 
+        @app.websocket("/ws/phone-speaker")
+        async def phone_speaker_ws(websocket: WebSocket, token: str = ""):
+            tok = token.strip()
+            if not _valid(tok):
+                await websocket.close(code=4001)
+                return
+            await websocket.accept()
+            self._speaker_clients.add(websocket)
+            try:
+                await websocket.send_json({"type": "config", "sample_rate": 24000, "channels": 1})
+                while True:
+                    await websocket.receive_text()
+            except WebSocketDisconnect:
+                pass
+            except Exception:
+                pass
+            finally:
+                self._speaker_clients.discard(websocket)
+
+        @app.websocket("/ws/avatar")
+        async def avatar_ws(websocket: WebSocket, token: str = ""):
+            tok = token.strip()
+            if not _valid(tok):
+                await websocket.close(code=4001)
+                return
+            await websocket.accept()
+            self._avatar_clients.add(websocket)
+            try:
+                while True:
+                    await websocket.receive_text()
+            except WebSocketDisconnect:
+                pass
+            finally:
+                self._avatar_clients.discard(websocket)
+
         @app.websocket("/ws")
         async def ws_ep(websocket: WebSocket, token: str = ""):
             tok = token.strip()
@@ -1229,6 +1417,34 @@ class DashboardServer:
 
     # ── serve ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _uvicorn_logging_options() -> tuple[bool, dict | None]:
+        """Return safe (use_colors, log_config) for both console and pythonw.exe launches."""
+        import copy
+        import sys as _sys
+
+        has_out = _sys.stdout is not None
+        has_err = _sys.stderr is not None
+        has_tty = bool(
+            has_out
+            and has_err
+            and hasattr(_sys.stdout, "isatty")
+            and _sys.stdout.isatty()
+            and hasattr(_sys.stderr, "isatty")
+            and _sys.stderr.isatty()
+        )
+        try:
+            log_cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+            log_cfg["formatters"]["default"]["use_colors"] = has_tty
+            log_cfg["formatters"]["access"]["use_colors"] = has_tty
+            if not has_err:
+                log_cfg["handlers"]["default"] = {"class": "logging.NullHandler"}
+            if not has_out:
+                log_cfg["handlers"]["access"] = {"class": "logging.NullHandler"}
+            return has_tty, log_cfg
+        except Exception:
+            return False, None
+
     async def _serve_redirector(self) -> None:
         """A plain-HTTP listener whose only job is to send people to HTTPS.
 
@@ -1259,14 +1475,25 @@ class DashboardServer:
                 f"https://{self._ip}:{SECURE_PORT}/{path}{query}",
                 status_code=307)
 
-        cfg = uvicorn.Config(bounce, host="0.0.0.0", port=PORT,
-                             log_level="warning")
+        use_colors, log_cfg = self._uvicorn_logging_options()
+        cfg = uvicorn.Config(
+            bounce,
+            host="0.0.0.0",
+            port=PORT,
+            log_level="warning",
+            use_colors=use_colors,
+            log_config=log_cfg,
+        )
         print(f"[Dashboard] Type by hand:  {self._ip}:{PORT}  "
               f"(sends you to the secure page)")
         srv = uvicorn.Server(cfg)
         self._servers.append(srv)
         try:
             await srv.serve()
+        except Exception as exc:
+            self._bind_error = f"Dashboard server failed to start: {type(exc).__name__}: {exc}"
+            print(f"[Dashboard] {self._bind_error}")
+            raise
         finally:
             if srv in self._servers:
                 self._servers.remove(srv)
@@ -1320,9 +1547,14 @@ class DashboardServer:
                   'config/api_keys.json (your phone will ask you to trust the '
                   'certificate once).')
 
+        use_colors, log_cfg = self._uvicorn_logging_options()
         cfg = uvicorn.Config(
-            self.app, host="0.0.0.0",
-            port=SECURE_PORT if use_ssl else PORT, log_level="warning",
+            self.app,
+            host="0.0.0.0",
+            port=SECURE_PORT if use_ssl else PORT,
+            log_level="warning",
+            use_colors=use_colors,
+            log_config=log_cfg,
             **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)}
                if use_ssl else {}),
         )
@@ -1361,6 +1593,10 @@ class DashboardServer:
         self._servers.append(srv)
         try:
             await srv.serve()
+        except Exception as exc:
+            self._bind_error = f"Dashboard server failed to start: {type(exc).__name__}: {exc}"
+            print(f"[Dashboard] {self._bind_error}")
+            raise
         finally:
             if srv in self._servers:
                 self._servers.remove(srv)
@@ -1375,9 +1611,11 @@ class DashboardServer:
         if self._redir_task is not None and not self._redir_task.done():
             self._redir_task.cancel()
             self._redir_task = None
-        for ws in list(self._clients):
+        for ws in list(self._clients) + list(self._speaker_clients) + list(self._avatar_clients):
             try:
                 await ws.close(code=1001)
             except Exception:
                 pass
         self._clients.clear()
+        self._speaker_clients.clear()
+        self._avatar_clients.clear()

@@ -703,6 +703,7 @@ class _BrowserSession:
                 "slow_mo":     0,
                 "viewport":    None,
                 "no_viewport": True,
+                "accept_downloads": True,
                 "timeout":     25_000,
             }
             if exe:
@@ -727,6 +728,7 @@ class _BrowserSession:
                 "slow_mo":     0,
                 "viewport":    None,
                 "no_viewport": True,
+                "accept_downloads": True,
                 "timeout":     25_000,
             }
             self._context = await engine_obj.launch_persistent_context(safari_profile, **kwargs)
@@ -741,6 +743,7 @@ class _BrowserSession:
             "slow_mo":     0,
             "viewport":    None,
             "no_viewport": True,
+            "accept_downloads": True,
             "timeout":     25_000,
             "args": [
                 "--start-maximized",
@@ -1051,6 +1054,80 @@ class _BrowserSession:
         except Exception as e:
             return f"Reload error: {e}"
 
+    async def download(
+        self,
+        url: str = "",
+        selector: str = "",
+        description: str = "",
+        destination: str = "downloads",
+        filename: str = "",
+    ) -> str:
+        """Download a file from the active webpage or direct URL into a local folder."""
+        from actions import file_controller as fc
+        dest_dir = fc._resolve_path(destination or "downloads")
+        if not fc._is_safe_path(dest_dir / "probe.tmp", write_op=True):
+            return outcome.failed("browser_download", f"protected system path: {dest_dir}")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        # Direct URL download via browser session cookies (or HTTP fallback)
+        if url and not (selector or description):
+            norm = _normalize_url(url)
+            try:
+                page = await self._get_page()
+                api_resp = await page.context.request.get(norm, timeout=60_000)
+                if api_resp.ok:
+                    cd = api_resp.headers.get("content-disposition", "")
+                    guessed = filename or fc._filename_from_cd(cd) or Path(norm.split("?")[0]).name or "download"
+                    safe = fc._sanitize_download_filename(guessed)
+                    save_path = fc._unique_dest_path(dest_dir, safe, overwrite=False)
+                    raw = await api_resp.body()
+                    if raw:
+                        save_path.write_bytes(raw)
+                        return outcome.done(
+                            "browser_download",
+                            url=norm,
+                            path=str(save_path.resolve()),
+                            filename=save_path.name,
+                            size_bytes=len(raw),
+                            verified=True,
+                        )
+            except Exception:
+                pass
+            return fc.download_file(norm, destination=str(dest_dir), name=filename)
+
+        # Trigger download by clicking a link/button on the currently loaded webpage
+        page = await self._get_page()
+        try:
+            async with page.expect_download(timeout=30_000) as dl_info:
+                if selector:
+                    await page.locator(selector).first.click(timeout=10_000)
+                elif description:
+                    loc = page.get_by_role("link", name=description).or_(
+                        page.get_by_role("button", name=description)
+                    ).or_(page.get_by_text(description))
+                    await loc.first.click(timeout=10_000)
+                elif url:
+                    await page.goto(_normalize_url(url), timeout=30_000)
+                else:
+                    return outcome.failed("browser_download", "Provide url, selector, or link description to download.")
+            dl = await dl_info.value
+            suggested = filename or dl.suggested_filename or "download"
+            safe = fc._sanitize_download_filename(suggested)
+            save_path = fc._unique_dest_path(dest_dir, safe, overwrite=False)
+            await dl.save_as(str(save_path))
+            return outcome.done(
+                "browser_download",
+                url=dl.url,
+                filename=save_path.name,
+                path=str(save_path.resolve()),
+                size_bytes=save_path.stat().st_size if save_path.exists() else 0,
+                verified=save_path.exists(),
+            )
+        except Exception as exc:
+            if url:
+                return fc.download_file(url, destination=str(dest_dir), name=filename)
+            return outcome.failed("browser_download", f"Browser download failed: {exc}")
+
     async def close_browser(self) -> str:
         await self._async_close()
         return f"{self.browser_name} closed."
@@ -1145,7 +1222,7 @@ _registry = _SessionRegistry()
 _ACTIONS = (
     "go_to", "search", "new_tab", "close_tab",
     "click", "smart_click", "type", "smart_type", "fill_form", "press",
-    "scroll", "get_text", "get_url", "screenshot",
+    "scroll", "get_text", "get_url", "screenshot", "download",
     "back", "forward", "reload",
     "switch", "list_browsers", "close", "close_all",
 )
@@ -1291,6 +1368,14 @@ def browser_control(
             result = sess.run(sess.close_tab())
         elif action == "screenshot":
             result = sess.run(sess.screenshot(params.get("path")))
+        elif action == "download":
+            result = sess.run(sess.download(
+                url=params.get("url", ""),
+                selector=params.get("selector", ""),
+                description=params.get("description", ""),
+                destination=params.get("destination") or params.get("path") or "downloads",
+                filename=params.get("name", ""),
+            ))
         elif action == "back":
             result = sess.run(sess.back())
         elif action == "forward":
@@ -1365,7 +1450,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"
+                "description": "go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | press | new_tab | close_tab | screenshot | download | back | forward | reload | switch | list_browsers | close | close_all"
             },
             "browser": {
                 "type": "STRING",
@@ -1409,7 +1494,15 @@ TOOL = {
             },
             "path": {
                 "type": "STRING",
-                "description": "Save path for screenshot"
+                "description": "Save path for screenshot or destination folder for download"
+            },
+            "destination": {
+                "type": "STRING",
+                "description": "Destination folder for download action (e.g. downloads, desktop, D:\\Files)"
+            },
+            "name": {
+                "type": "STRING",
+                "description": "Optional filename when saving a downloaded file"
             },
             "incognito": {
                 "type": "BOOLEAN",

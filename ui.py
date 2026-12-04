@@ -293,6 +293,10 @@ class BlackCyberAIUI:
         """Thread-safe: draw the coding agent's live progress in the panel."""
         self._win._codejob_sig.emit(dict(job))
 
+    def update_live_screen_state(self, state: dict) -> None:
+        """Thread-safe: update HUD Share Screen status, badge, and telemetry."""
+        self._win._live_screen_sig.emit(dict(state or {}))
+
     def show_quiz(self, topic: str, questions, grade=None) -> None:
         """Thread-safe: put an interactive quiz on the board.
 
@@ -394,6 +398,14 @@ class BlackCyberAIUI:
     def stop_camera_stream(self) -> None:
         """Thread-safe: stop the live camera feed."""
         self._win.stop_camera_stream()
+
+    def update_live_screen_state(self, state: dict) -> None:
+        """Thread-safe: mirror Live Screen Sharing state into HUD controls."""
+        try:
+            if not self._closed:
+                self._win._live_screen_sig.emit(dict(state or {}))
+        except Exception:
+            pass
 
     @property
     def assistant_name(self) -> str:

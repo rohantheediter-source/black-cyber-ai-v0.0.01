@@ -126,7 +126,8 @@ TOOL = {
         "list. For a quick answer the user is waiting for, use web_search instead. "
         "start = hand the task to an agent — agent 'researcher' for research (it plans, reads "
         "sources in full, checks every quote against the page and writes a cited report), "
-        "'general' for other work; task = the whole request, self-contained, in the user's words; "
+        "'file_researcher' for autonomous background file research & downloads into a user-specified "
+        "local folder, 'general' for other work; task = the whole request, self-contained, in the user's words; "
         "minutes = the time budget when the user gives one ('research this for 10 minutes' -> 10); "
         "without one, 10 for research, more (20-40) when the user asks for something thorough or "
         "in depth; at = start later, "
@@ -137,8 +138,7 @@ TOOL = {
         "result; finish = stop now and write up what was found; cancel = stop without a result; "
         "steer = add an instruction to a running task (note); agents = the available agents. "
         "task_id may be left empty to mean the latest task."),
-    "brief": "Hands long work (research, reports) to a background agent: start, list, status, "
-             "result, finish, cancel, steer.",
+    "brief": "Hands long work (autonomous online file research & download via agent='file_researcher', deep research via 'researcher', reports via 'general') to a background agent: start, list, status, result, finish, cancel, steer.",
     "tier": "core",
     "parameters": {
         "type": "OBJECT",
@@ -146,7 +146,7 @@ TOOL = {
             "action": {"type": "STRING",
                        "enum": ["start", "list", "status", "result", "finish", "cancel", "steer", "agents"]},
             "task": {"type": "STRING", "description": "for start: the whole task, self-contained"},
-            "agent": {"type": "STRING", "description": "for start: researcher | general"},
+            "agent": {"type": "STRING", "description": "for start: researcher | file_researcher | general"},
             "minutes": {"type": "INTEGER", "description": "for start: time budget in minutes"},
             "at": {"type": "STRING", "description": "for start: when to begin, local time"},
             "deliver": {"type": "STRING", "enum": ["voice", "panel", "silent"],

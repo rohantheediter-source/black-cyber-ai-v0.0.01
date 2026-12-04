@@ -76,11 +76,13 @@ from gui.overlays import (
     ClipboardPanel,
     ConfirmBanner,
     CustomizeOverlay,
+    LiveScreenOverlay,
     MemoryOverlay,
     PluginManagerOverlay,
     PluginSettingsOverlay,
     RemoteKeyOverlay,
     SetupOverlay,
+    TelegramMonitorOverlay,
 )
 from gui.providers_panel import (
     ProvidersOverlay,
@@ -99,6 +101,7 @@ class MainWindow(QMainWindow):
     _state_sig      = pyqtSignal(str)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _codejob_sig    = pyqtSignal(object)     # dev_agent job state — live coding panel
+    _live_screen_sig = pyqtSignal(object)    # LiveScreenManager state snapshot
     _reconfig_sig   = pyqtSignal()           # trigger setup overlay from any thread
     _camera_sig     = pyqtSignal(bytes)      # show camera frame preview (small overlay)
     _cam_stream_sig = pyqtSignal(bool)       # True=start live stream, False=stop
@@ -168,6 +171,8 @@ class MainWindow(QMainWindow):
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
         self._customize_overlay: CustomizeOverlay | None = None
+        self._live_screen_overlay: LiveScreenOverlay | None = None
+        self._live_screen_active = False
 
         central = QWidget()
         central.setStyleSheet(f"background: {C.BG};")
@@ -424,6 +429,19 @@ class MainWindow(QMainWindow):
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
+        self._live_screen_sig.connect(self._on_live_screen_state)
+        self._unsub_live_screen = None
+        try:
+            from core import live_screen as _live_screen
+            def _on_mgr_state(s):
+                if not getattr(self, "_closing", False):
+                    try:
+                        self._live_screen_sig.emit(s)
+                    except RuntimeError:
+                        pass
+            self._unsub_live_screen = _live_screen.get_manager().subscribe_state(_on_mgr_state)
+        except Exception:
+            pass
         self._quit_sig.connect(self.close)
         self._raise_sig.connect(self._bring_to_front)
         self._cam_stop = threading.Event()
@@ -1183,6 +1201,8 @@ class MainWindow(QMainWindow):
             self._position_quick_drawer()
         if hasattr(self, '_ctrl_drawer') and self._ctrl_drawer.isVisible():
             self._position_ctrl_drawer()
+        if getattr(self, '_live_screen_overlay', None) and self._live_screen_overlay.isVisible():
+            self._centre_overlay(self._live_screen_overlay)
         self._fit_video()
 
     def _update_metrics(self):
@@ -1331,9 +1351,11 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "_status_strip"):
             return
         mic = ("MIC · MUTED", "MUTED_C") if self._muted else ("MIC · LIVE", "GREEN")
+        scr = ("SCREEN · LIVE", "GREEN") if getattr(self, "_live_screen_active", False) else ("SCREEN · OFF", "TEXT_DIM")
         self._status_strip.set_items([
             (f"ENGINE · {getattr(self, '_engine_label', 'GEMINI LIVE')}", "GREEN"),
             mic,
+            scr,
             (f"PROTOCOL · {APP_PROTOCOL}", "PRI"),
         ])
 
@@ -1630,6 +1652,34 @@ class MainWindow(QMainWindow):
         self._interrupt_btn.clicked.connect(self._do_interrupt)
         row.addWidget(self._interrupt_btn, 1)
         cmd.body.addLayout(row)
+
+        ls_row = QHBoxLayout()
+        ls_row.setSpacing(6)
+        self._share_screen_btn = QPushButton("◈  SHARE SCREEN")
+        self._share_screen_btn.setFixedHeight(30)
+        self._share_screen_btn.setFont(px_font(10, QFont.Weight.Bold, spacing=1.0))
+        self._share_screen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._share_screen_btn.setToolTip("Start or instantly stop Live Screen Sharing")
+        self._share_screen_btn.clicked.connect(self._toggle_live_screen)
+        ls_row.addWidget(self._share_screen_btn, 3)
+
+        self._screen_panel_btn = QPushButton("CONTROL HUD")
+        self._screen_panel_btn.setFixedHeight(30)
+        self._screen_panel_btn.setFont(px_font(10, QFont.Weight.DemiBold, spacing=0.8))
+        self._screen_panel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._screen_panel_btn.setStyleSheet(btn_css("dim"))
+        self._screen_panel_btn.setToolTip("Open Live Screen Source Picker, Task Progress & Action History")
+        self._screen_panel_btn.clicked.connect(self._open_live_screen)
+        ls_row.addWidget(self._screen_panel_btn, 2)
+        cmd.body.addLayout(ls_row)
+
+        self._live_share_badge = QLabel("")
+        self._live_share_badge.setWordWrap(True)
+        self._live_share_badge.setFont(hud_font(8, QFont.Weight.Bold))
+        self._live_share_badge.hide()
+        cmd.body.addWidget(self._live_share_badge)
+        self._style_live_screen_controls(False)
+
         lay.addWidget(cmd)
         return w
 
@@ -1658,6 +1708,8 @@ class MainWindow(QMainWindow):
         _btn("⚙  CUSTOMISE ASSISTANT", self._open_customize)
         _btn("🎧  AUDIO DEVICES", self._open_audio_devices)
         _btn("🧠  MEMORY", self._open_memory_panel)
+        _btn("🖥  LIVE SCREEN && CONTROL", self._open_live_screen, self._BTN_PRI)
+        _btn("📡  TELEGRAM MONITOR", self._open_telegram_monitor)
         _btn("🧩  PLUGINS", self._open_plugin_manager)
         _btn("⚙  PLUGIN SETTINGS", self._open_plugin_settings)
         # The button is built here with the rest of the drawer; the panel behind
@@ -2797,6 +2849,85 @@ class MainWindow(QMainWindow):
         self._centre_overlay(ov)
         self._memory_overlay = ov
 
+    def _open_telegram_monitor(self):
+        prev = getattr(self, "_telegram_overlay", None)
+        if prev is not None:
+            try:
+                prev.hide()
+                prev.deleteLater()
+            except Exception:
+                pass
+        ov = TelegramMonitorOverlay(parent=self.centralWidget())
+        ov.closed.connect(ov.deleteLater)
+        self._centre_overlay(ov)
+        self._telegram_overlay = ov
+
+    # ── Live Screen Sharing & AI Computer Control ─────────────────────────────
+
+    def _open_live_screen(self):
+        prev = getattr(self, "_live_screen_overlay", None)
+        if prev is not None:
+            try:
+                prev.hide()
+                prev.deleteLater()
+            except Exception:
+                pass
+        ov = LiveScreenOverlay(parent=self.centralWidget(), ui_owner=self)
+        ov.closed.connect(lambda: setattr(self, "_live_screen_overlay", None))
+        ov.closed.connect(ov.deleteLater)
+        self._centre_overlay(ov)
+        self._live_screen_overlay = ov
+
+    def _toggle_live_screen(self):
+        try:
+            from core import live_screen
+            mgr = live_screen.get_manager()
+            if mgr.is_sharing:
+                mgr.stop_sharing(reason="hud_stop_button")
+                return
+        except Exception:
+            pass
+        self._open_live_screen()
+
+    def _style_live_screen_controls(self, active: bool, detail: str = "") -> None:
+        self._live_screen_active = bool(active)
+        if hasattr(self, "_share_screen_btn"):
+            if active:
+                self._share_screen_btn.setText("■  STOP SHARING")
+                self._share_screen_btn.setStyleSheet(
+                    f"QPushButton {{ background: rgba(255, 51, 85, 36); color: {C.RED}; "
+                    f"border: 1px solid {C.RED}; border-radius: 3px; padding: 0 8px; }}"
+                    f"QPushButton:hover {{ background: rgba(255, 51, 85, 70); color: {C.WHITE}; }}"
+                )
+            else:
+                self._share_screen_btn.setText("◈  SHARE SCREEN")
+                self._share_screen_btn.setStyleSheet(btn_css("primary"))
+        if hasattr(self, "_live_share_badge"):
+            if active:
+                self._live_share_badge.setText(f"● SCREEN SHARING ACTIVE{(' · ' + detail) if detail else ''}")
+                self._live_share_badge.setStyleSheet(
+                    f"color: {C.GREEN}; background: rgba(0, 255, 136, 18); "
+                    f"border: 1px solid {C.GREEN}; border-radius: 3px; padding: 4px 8px;"
+                )
+                self._live_share_badge.show()
+            else:
+                self._live_share_badge.hide()
+        self._refresh_status_strip()
+
+    def _on_live_screen_state(self, state: object):
+        if not isinstance(state, dict):
+            return
+        active = bool(state.get("sharing_active"))
+        src = state.get("source") or {}
+        app_lbl = state.get("active_app") or src.get("title") or ""
+        task = state.get("current_task") or {}
+        t_prog = task.get("progress_pct") if isinstance(task, dict) else state.get("task_progress")
+        t_stat = str((task.get("status") if isinstance(task, dict) else None) or state.get("task_status") or "").lower()
+        detail = app_lbl[:28]
+        if t_stat == "running" and t_prog is not None:
+            detail = f"{detail} | Task {t_prog}%" if detail else f"Task {t_prog}%"
+        self._style_live_screen_controls(active, detail)
+
     # ── Irreversible-action confirmation ─────────────────────────────────────
 
     def _show_confirm_banner(self, title: str, detail: str):
@@ -3014,7 +3145,19 @@ class MainWindow(QMainWindow):
                 cb.dataChanged.disconnect(self._on_clipboard_changed)
         except Exception:
             pass
-        for attr in ("_remote_overlay", "_customize_overlay", "_confirm_overlay", "_overlay"):
+        try:
+            unsub = getattr(self, "_unsub_live_screen", None)
+            if unsub is not None:
+                unsub()
+                self._unsub_live_screen = None
+        except Exception:
+            pass
+        try:
+            from core import live_screen
+            live_screen.get_manager().stop_sharing(reason="window_closed")
+        except Exception:
+            pass
+        for attr in ("_remote_overlay", "_customize_overlay", "_confirm_overlay", "_live_screen_overlay", "_overlay"):
             ov = getattr(self, attr, None)
             if ov is not None:
                 try:

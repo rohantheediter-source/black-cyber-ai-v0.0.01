@@ -106,13 +106,21 @@ def _launch_windows(app_name: str) -> bool:
     if resolved:
         try:
             ext = os.path.splitext(resolved)[1].lower()
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if ext in (".cmd", ".bat") else 0
-            subprocess.Popen(
-                [resolved],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=flags,
-            )
+            stem = os.path.splitext(os.path.basename(resolved))[0].lower()
+            is_console_tool = stem in ("cmd", "powershell", "pwsh", "wt", "wsl", "bash", "python", "python3")
+            if is_console_tool:
+                subprocess.Popen(
+                    [resolved],
+                    creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+                )
+            else:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if ext in (".cmd", ".bat") else 0
+                subprocess.Popen(
+                    [resolved],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                )
             return True
         except Exception as exc:
             print(f"[open_app] Popen failed for {resolved!r}: {exc}")

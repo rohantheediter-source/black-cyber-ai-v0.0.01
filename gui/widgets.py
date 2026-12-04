@@ -892,6 +892,11 @@ def paint_icon(p: QPainter, kind: str, r: QRectF, col: QColor) -> None:
                                  QPointF(cx, cy - s * 0.7), QPointF(cx, cy + s * 0.7),
                                  QPointF(cx - s * 0.4, cy + s * 0.3), QPointF(cx - s * 0.8, cy + s * 0.3)]))
         p.drawArc(QRectF(cx - s * 0.3, cy - s * 0.5, s * 0.8, s * 1.0), -60 * 16, 120 * 16)
+    elif kind == "screen":
+        p.drawRect(QRectF(cx - s * 0.82, cy - s * 0.62, s * 1.64, s * 1.06))
+        p.drawLine(QLineF(cx - s * 0.35, cy + s * 0.72, cx + s * 0.35, cy + s * 0.72))
+        p.drawLine(QLineF(cx, cy + s * 0.44, cx, cy + s * 0.72))
+        p.drawEllipse(QPointF(cx, cy - s * 0.09), s * 0.20, s * 0.20)
 
 
 class IconButton(QPushButton):

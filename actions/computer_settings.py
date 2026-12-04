@@ -1,8 +1,13 @@
 #computer_settings.py
+import base64
+import ctypes
+from ctypes import wintypes
 import json
+import os
 import re
 import shutil
 import sys
+import threading
 import time
 import subprocess
 import platform
@@ -106,11 +111,140 @@ def volume_down(step: int = 10):
     _volume_step(-abs(int(step)))
 
 
+def _win_run_ps(script: str, timeout: int = 8) -> subprocess.CompletedProcess:
+    """Run a PowerShell snippet on Windows with -NoProfile and EncodedCommand."""
+    wrapped = "$ProgressPreference = 'SilentlyContinue'\n" + script
+    encoded = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, **_WIN_HIDE,
+    )
+
+
+def _with_win_endpoint(fn):
+    """Run fn(IAudioEndpointVolume) inside an initialized STA COM apartment.
+
+    asyncio executor threads start without COM initialized or may already be
+    bound to MTA (COINIT_MULTITHREADED). When CoInitialize fails with
+    RPC_E_CHANGED_MODE (-2147417850), dispatch onto a clean STA worker thread.
+    """
+    import comtypes
+
+    def _invoke():
+        return fn(_win_endpoint_volume())
+
+    inited = False
+    try:
+        comtypes.CoInitialize()
+        inited = True
+        return _invoke()
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != -2147417850:
+            raise
+    finally:
+        if inited:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+    # Thread already locked into MTA — run the COM call on a fresh STA thread.
+    box: dict = {}
+
+    def _sta_worker():
+        sta_inited = False
+        try:
+            comtypes.CoInitialize()
+            sta_inited = True
+            box["result"] = _invoke()
+        except BaseException as exc:
+            box["error"] = exc
+        finally:
+            if sta_inited:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=_sta_worker, daemon=True, name="bcai-audio-com")
+    t.start()
+    t.join(timeout=5.0)
+    if t.is_alive():
+        raise TimeoutError("Audio COM endpoint call timed out")
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def _dxva2_monitors():
+    """Return physical monitor handles for Windows external monitors via dxva2."""
+    class _PHYSICAL_MONITOR(ctypes.Structure):
+        _fields_ = [
+            ("hPhysicalMonitor", wintypes.HANDLE),
+            ("szPhysicalMonitorDescription", wintypes.WCHAR * 128),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    dxva2 = ctypes.WinDLL("dxva2", use_last_error=True)
+
+    handles: list[wintypes.HANDLE] = []
+    hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
+    if not hmon:
+        return dxva2, handles, None
+
+    count = wintypes.DWORD()
+    if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, ctypes.byref(count)) or count.value == 0:
+        return dxva2, handles, None
+
+    arr = (_PHYSICAL_MONITOR * count.value)()
+    if not dxva2.GetPhysicalMonitorsFromHMONITOR(hmon, count.value, arr):
+        return dxva2, handles, None
+
+    return dxva2, [arr[i].hPhysicalMonitor for i in range(count.value)], (count.value, arr)
+
+
+def _dxva2_brightness_get() -> int | None:
+    try:
+        dxva2, handles, cleanup = _dxva2_monitors()
+        if not handles:
+            return None
+        try:
+            mn, cur, mx = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+            if dxva2.GetMonitorBrightness(handles[0], ctypes.byref(mn), ctypes.byref(cur), ctypes.byref(mx)):
+                span = mx.value - mn.value
+                if span > 0:
+                    return max(0, min(100, round((cur.value - mn.value) * 100 / span)))
+                return max(0, min(100, int(cur.value)))
+        finally:
+            dxva2.DestroyPhysicalMonitors(cleanup[0], cleanup[1])
+    except Exception:
+        pass
+    return None
+
+
+def _dxva2_brightness_set(value: int) -> bool:
+    dxva2, handles, cleanup = _dxva2_monitors()
+    if not handles:
+        return False
+    changed = False
+    try:
+        mn, cur, mx = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+        for h in handles:
+            if dxva2.GetMonitorBrightness(h, ctypes.byref(mn), ctypes.byref(cur), ctypes.byref(mx)):
+                target = mn.value + round((mx.value - mn.value) * (value / 100.0))
+                if dxva2.SetMonitorBrightness(h, int(target)):
+                    changed = True
+    finally:
+        dxva2.DestroyPhysicalMonitors(cleanup[0], cleanup[1])
+    return changed
+
+
 def mute_get() -> bool | None:
     """Whether the sound is muted, or None where this system will not say."""
     try:
         if _OS == "Windows":
-            return bool(_win_endpoint_volume().GetMute())
+            return bool(_with_win_endpoint(lambda ep: ep.GetMute()))
         if _OS == "Darwin":
             r = subprocess.run(["osascript", "-e", "output muted of (get volume settings)"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
@@ -133,10 +267,13 @@ def mute_set(muted: bool) -> None:
     muted = bool(muted)
     if _OS == "Windows":
         try:
-            _win_endpoint_volume().SetMute(1 if muted else 0, None)
+            _with_win_endpoint(lambda ep: ep.SetMute(1 if muted else 0, None))
             return
         except Exception as e:
-            print(f"[Settings] pycaw mute failed, using the mute key: {e}")
+            print(f"[Settings] pycaw mute failed, checking fallback: {e}")
+            current = mute_get()
+            if current is not None and current == muted:
+                return
             pyautogui.press("volumemute")
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e",
@@ -193,8 +330,15 @@ def _win_endpoint_volume():
     number from decibels.
     """
     from ctypes import cast, POINTER
+    import comtypes
     from comtypes import CLSCTX_ALL
     from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+    try:
+        comtypes.CoInitialize()
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != -2147417850:
+            raise
 
     speakers = AudioUtilities.GetSpeakers()
     endpoint = getattr(speakers, "EndpointVolume", None)
@@ -214,7 +358,7 @@ def volume_get() -> int | None:
     try:
         if _OS == "Windows":
             return max(0, min(100, round(
-                _win_endpoint_volume().GetMasterVolumeLevelScalar() * 100)))
+                _with_win_endpoint(lambda ep: ep.GetMasterVolumeLevelScalar()) * 100)))
         if _OS == "Darwin":
             r = subprocess.run(["osascript", "-e", "output volume of (get volume settings)"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
@@ -231,13 +375,16 @@ def brightness_get() -> int | None:
     """Current brightness 0-100, or None where it cannot be read."""
     try:
         if _OS == "Windows":
-            r = subprocess.run(
-                ["powershell", "-Command",
-                 "(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightness)"
-                 ".CurrentBrightness"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, **_WIN_HIDE
+            r = _win_run_ps(
+                "$b = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1; "
+                "if (-not $b) { $b = Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1 }; "
+                "if ($b) { $b.CurrentBrightness }",
+                timeout=8,
             )
-            return max(0, min(100, int(r.stdout.strip())))
+            txt = (r.stdout or "").strip()
+            if r.returncode == 0 and txt.isdigit():
+                return max(0, min(100, int(txt)))
+            return _dxva2_brightness_get()
         if _OS == "Linux" and shutil.which("brightnessctl"):
             cur = int(subprocess.run(["brightnessctl", "get"],
                                      capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout.strip())
@@ -259,12 +406,20 @@ def brightness_set(value: int) -> None:
     way undo puts back a value captured before a change."""
     value = max(0, min(100, int(value)))
     if _OS == "Windows":
-        subprocess.run(
-            ["powershell", "-Command",
-             "(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightnessMethods)"
-             f".WmiSetBrightness(1, {value})"],
-            capture_output=True, timeout=5, **_WIN_HIDE
+        r = _win_run_ps(
+            "$m = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($m) { $null = Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{ Timeout = 1; Brightness = " + str(value) + " } -ErrorAction Stop; Write-Output 'OK'; exit 0 }; "
+            "$w = Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($w) { $null = $w.WmiSetBrightness(1, " + str(value) + "); Write-Output 'OK'; exit 0 }; "
+            "Write-Error 'No WMI monitor brightness control available'; exit 1",
+            timeout=8,
         )
+        if r.returncode == 0 and "OK" in (r.stdout or ""):
+            return
+        if _dxva2_brightness_set(value):
+            return
+        detail = (r.stderr or r.stdout or "Monitor does not support software brightness control").strip()
+        raise RuntimeError(detail)
     elif _OS == "Darwin":
         # macOS has no command that takes a level, and its brightness keys move
         # it in sixteenths: to the bottom, then up to the level. Was a no-op.
@@ -288,12 +443,14 @@ def volume_set(value: int):
             # Scalar, not decibels: this is the number the Windows slider shows,
             # so "set the volume to 40" lands where the user expects rather than
             # wherever a dB conversion happens to put it.
-            endpoint = _win_endpoint_volume()
-            endpoint.SetMasterVolumeLevelScalar(value / 100.0, None)
-            # A level asked for is a level to be heard — the volume keys unmute
-            # too. Setting 60 on a muted machine used to leave it silent.
-            if value > 0 and endpoint.GetMute():
-                endpoint.SetMute(0, None)
+            def _apply(ep):
+                ep.SetMasterVolumeLevelScalar(value / 100.0, None)
+                # A level asked for is a level to be heard — the volume keys unmute
+                # too. Setting 60 on a muted machine used to leave it silent.
+                if value > 0 and ep.GetMute():
+                    ep.SetMute(0, None)
+
+            _with_win_endpoint(_apply)
             return
         except Exception as e:
             # The old fallback pressed mute twice, which changes nothing. Each
@@ -402,9 +559,42 @@ def full_screen():
     if _OS == "Darwin": pyautogui.hotkey("ctrl", "command", "f")
     else:               pyautogui.press("f11")
 
+def _win_target_hwnd() -> int | None:
+    """Return the active non-assistant window handle on Windows, if any."""
+    try:
+        from core import appidentity
+        fg = appidentity.foreground_app()
+        if fg is not None:
+            hwnds = appidentity._hwnds_for(fg.pid)
+            if hwnds:
+                return hwnds[0]
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        return hwnd or None
+    except Exception:
+        return None
+
+
+def _win_shell_open(target: str) -> None:
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    rc = int(shell32.ShellExecuteW(None, "open", target, None, None, 1) or 0)
+    if rc <= 32:
+        raise RuntimeError(f"ShellExecuteW({target!r}) failed with code {rc}")
+
+
 def minimize_window():
-    if _OS == "Darwin": pyautogui.hotkey("command", "m")
-    else:               pyautogui.hotkey("win", "down")
+    if _OS == "Darwin":
+        pyautogui.hotkey("command", "m")
+    elif _OS == "Windows":
+        hwnd = _win_target_hwnd()
+        if hwnd:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            if user32.ShowWindow(hwnd, 6):  # SW_MINIMIZE
+                return
+        pyautogui.hotkey("win", "down")
+    else:
+        pyautogui.hotkey("win", "down")
+
 
 def maximize_window():
     if _OS == "Darwin":
@@ -413,6 +603,11 @@ def maximize_window():
             'using {control down, command down}'],
             capture_output=True)
     elif _OS == "Windows":
+        hwnd = _win_target_hwnd()
+        if hwnd:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            if user32.ShowWindow(hwnd, 3):  # SW_MAXIMIZE
+                return
         pyautogui.hotkey("win", "up")
     else:
         try:
@@ -421,8 +616,16 @@ def maximize_window():
         except Exception:
             pyautogui.hotkey("super", "up")
 
+
 def snap_left():
     if _OS == "Windows":
+        try:
+            from core import appidentity
+            fg = appidentity.foreground_app()
+            if fg is not None:
+                appidentity.focus(fg)
+        except Exception:
+            pass
         pyautogui.hotkey("win", "left")
     elif _OS == "Darwin":
         # macOS has no built-in snap; try Rectangle app shortcut if installed
@@ -438,8 +641,16 @@ def snap_left():
         except Exception:
             pass
 
+
 def snap_right():
     if _OS == "Windows":
+        try:
+            from core import appidentity
+            fg = appidentity.foreground_app()
+            if fg is not None:
+                appidentity.focus(fg)
+        except Exception:
+            pass
         pyautogui.hotkey("win", "right")
     elif _OS == "Darwin":
         try:
@@ -454,18 +665,26 @@ def snap_right():
         except Exception:
             pass
 
+
 def switch_window():
     if _OS == "Darwin": pyautogui.hotkey("command", "tab")
     else:               pyautogui.hotkey("alt", "tab")
 
+
 def show_desktop():
-    if _OS == "Darwin":   pyautogui.hotkey("fn", "f11")
-    elif _OS == "Windows": pyautogui.hotkey("win", "d")
-    else:                  pyautogui.hotkey("super", "d")
+    if _OS == "Darwin":
+        pyautogui.hotkey("fn", "f11")
+    elif _OS == "Windows":
+        r = _win_run_ps("(New-Object -ComObject Shell.Application).ToggleDesktop()", timeout=5)
+        if r.returncode != 0:
+            pyautogui.hotkey("win", "d")
+    else:
+        pyautogui.hotkey("super", "d")
+
 
 def open_task_manager():
     if _OS == "Windows":
-        pyautogui.hotkey("ctrl", "shift", "esc")
+        _win_shell_open("taskmgr.exe")
     elif _OS == "Darwin":
         subprocess.Popen(["open", "-a", "Activity Monitor"])
     else:
@@ -656,7 +875,9 @@ def take_screenshot():
 
 def lock_screen():
     if _OS == "Windows":
-        pyautogui.hotkey("win", "l")
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if not user32.LockWorkStation():
+            raise ctypes.WinError(ctypes.get_last_error())
     elif _OS == "Darwin":
         subprocess.run(["pmset", "displaysleepnow"], capture_output=True)
     else:
@@ -669,9 +890,13 @@ def lock_screen():
                 subprocess.run(cmd, capture_output=True)
                 return
 
+
 def open_system_settings():
     if _OS == "Windows":
-        pyautogui.hotkey("win", "i")
+        try:
+            os.startfile("ms-settings:")
+        except Exception:
+            _win_shell_open("ms-settings:")
     elif _OS == "Darwin":
         subprocess.Popen(["open", "-a", "System Preferences"])
     else:
@@ -680,9 +905,10 @@ def open_system_settings():
                 subprocess.Popen(cmd)
                 return
 
+
 def open_file_explorer():
     if _OS == "Windows":
-        pyautogui.hotkey("win", "e")
+        _win_shell_open("explorer.exe")
     elif _OS == "Darwin":
         subprocess.Popen(["open", str(Path.home())])
     else:
@@ -692,21 +918,28 @@ def open_file_explorer():
                 return
         subprocess.Popen(["xdg-open", str(Path.home())])
 
+
 def sleep_display():
     if _OS == "Windows":
-        try:
-            import ctypes
-            ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
-        except Exception as e:
-            print(f"[Settings] sleep_display failed: {e}")
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        # SendNotifyMessageW avoids blocking forever if any top-level window is hung.
+        ok = user32.SendNotifyMessageW(0xFFFF, 0x0112, 0xF170, 2)
+        if not ok:
+            ok = user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2)
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
     elif _OS == "Darwin":
         subprocess.run(["pmset", "displaysleepnow"], capture_output=True)
     else:
         subprocess.run(["xset", "dpms", "force", "off"], capture_output=True)
 
+
 def open_run():
     if _OS == "Windows":
-        pyautogui.hotkey("win", "r")
+        r = _win_run_ps("(New-Object -ComObject Shell.Application).FileRun()", timeout=5)
+        if r.returncode != 0:
+            pyautogui.hotkey("win", "r")
+
 
 def dark_mode():
     if _OS == "Darwin":
@@ -715,30 +948,36 @@ def dark_mode():
             'to set dark mode to not dark mode'],
             capture_output=True)
     elif _OS == "Windows":
+        import winreg
+        key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_ALL_ACCESS)
         try:
-            import winreg
-            key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_ALL_ACCESS)
-            current, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-            winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, 1 - current)
-            winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, 1 - current)
+            try:
+                current, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            except FileNotFoundError:
+                current = 1
+            new_val = 0 if int(current) != 0 else 1
+            winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, new_val)
+            winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, new_val)
+        finally:
             winreg.CloseKey(key)
-        except Exception as e:
-            print(f"[Settings] dark_mode registry failed: {e}")
+        # Notify Explorer / Taskbar / apps to apply the theme immediately.
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SendMessageTimeoutW(
+            0xFFFF, 0x001A, 0, "ImmersiveColorSet", 0x0002, 2000, None
+        )
     else:
-        try:
-            result = subprocess.run(
-                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace"
-            )
-            current = result.stdout.strip()
-            new_scheme = "'default'" if "dark" in current else "'prefer-dark'"
-            subprocess.run(
-                ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", new_scheme],
-                capture_output=True
-            )
-        except Exception as e:
-            print(f"[Settings] dark_mode Linux failed: {e}")
+        result = subprocess.run(
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+        current = result.stdout.strip()
+        new_scheme = "'default'" if "dark" in current else "'prefer-dark'"
+        subprocess.run(
+            ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", new_scheme],
+            capture_output=True
+        )
+
 
 def toggle_wifi():
     if _OS == "Darwin":
@@ -748,46 +987,111 @@ def toggle_wifi():
             capture_output=True, text=True, encoding="utf-8", errors="replace"
         )
         state = "off" if "On" in result.stdout else "on"
-        subprocess.run(["networksetup", "-setairportpower", iface, state],
-            capture_output=True)
+        r = subprocess.run(["networksetup", "-setairportpower", iface, state],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "Failed to toggle Wi-Fi on macOS").strip())
     elif _OS == "Windows":
-        try:
-            subprocess.run(
-                ["powershell", "-Command",
-                 "$adapter = Get-NetAdapter | Where-Object {$_.PhysicalMediaType -eq 'Native 802.11'};"
-                 "if ($adapter.Status -eq 'Up') { Disable-NetAdapter -Name $adapter.Name -Confirm:$false }"
-                 "else { Enable-NetAdapter -Name $adapter.Name -Confirm:$false }"],
-                capture_output=True, timeout=10, **_WIN_HIDE
-            )
-        except Exception as e:
-            print(f"[Settings] toggle_wifi Windows failed: {e}")
+        ps_winrt = """
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioState,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*'
+})[0]
+function Await-WinRT($op, $resType) {
+    $t = $asTask.MakeGenericMethod($resType).Invoke($null, @($op))
+    return $t.GetAwaiter().GetResult()
+}
+$access = Await-WinRT ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+if ($access -ne [Windows.Devices.Radios.RadioAccessStatus]::Allowed) {
+    Write-Output "ACCESS:$access"
+    exit 2
+}
+$radios = Await-WinRT ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$wifi = $radios | Where-Object { $_.Kind -eq [Windows.Devices.Radios.RadioKind]::WiFi } | Select-Object -First 1
+if (-not $wifi) {
+    Write-Output "NO_WIFI_RADIO"
+    exit 3
+}
+$target = if ($wifi.State -eq [Windows.Devices.Radios.RadioState]::On) { [Windows.Devices.Radios.RadioState]::Off } else { [Windows.Devices.Radios.RadioState]::On }
+$res = Await-WinRT ($wifi.SetStateAsync($target)) ([Windows.Devices.Radios.RadioAccessStatus])
+if ($res -ne [Windows.Devices.Radios.RadioAccessStatus]::Allowed) {
+    Write-Output "SET_STATUS:$res"
+    exit 4
+}
+Write-Output ("WIFI:" + $target.ToString())
+"""
+        r = _win_run_ps(ps_winrt, timeout=12)
+        if r.returncode == 0 and "WIFI:" in (r.stdout or ""):
+            return
+
+        # Fallback: NetAdapter (works when elevated or in environments without Radio WinRT)
+        ps_net = """
+$adapter = Get-NetAdapter | Where-Object {
+    $_.PhysicalMediaType -eq 'Native 802.11' -or $_.Name -like '*Wi-Fi*' -or $_.InterfaceDescription -like '*Wi-Fi*' -or $_.InterfaceDescription -like '*Wireless*'
+} | Select-Object -First 1
+if (-not $adapter) { Write-Error 'No Wi-Fi network adapter found'; exit 1 }
+if ($adapter.Status -eq 'Up') {
+    Disable-NetAdapter -Name $adapter.Name -Confirm:$false -ErrorAction Stop
+    Write-Output 'WIFI:Off'
+} else {
+    Enable-NetAdapter -Name $adapter.Name -Confirm:$false -ErrorAction Stop
+    Write-Output 'WIFI:On'
+}
+"""
+        r2 = _win_run_ps(ps_net, timeout=12)
+        if r2.returncode == 0 and "WIFI:" in (r2.stdout or ""):
+            return
+        err = (r2.stderr or r2.stdout or r.stderr or r.stdout or "Wi-Fi toggle failed (may require administrator privileges)").strip()
+        raise RuntimeError(err)
     else:
-        try:
-            result = subprocess.run(["nmcli", "radio", "wifi"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-            state  = "off" if "enabled" in result.stdout else "on"
-            subprocess.run(["nmcli", "radio", "wifi", state], capture_output=True)
-        except Exception as e:
-            print(f"[Settings] toggle_wifi Linux failed: {e}")
+        result = subprocess.run(["nmcli", "radio", "wifi"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        state = "off" if "enabled" in result.stdout else "on"
+        r = subprocess.run(["nmcli", "radio", "wifi", state], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "nmcli failed").strip())
+
 
 def restart_computer():
     if _OS == "Windows":
-        subprocess.run(["shutdown", "/r", "/t", "10"], capture_output=True, **_WIN_HIDE)
+        r = subprocess.run(
+            ["shutdown", "/r", "/t", "10"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            **_WIN_HIDE,
+        )
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or f"shutdown /r exited {r.returncode}").strip())
     elif _OS == "Darwin":
-        subprocess.run(["osascript", "-e",
-            'tell application "System Events" to restart'],
-            capture_output=True)
+        r = subprocess.run(["osascript", "-e", 'tell application "System Events" to restart'],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "macOS restart failed").strip())
     else:
-        subprocess.run(["systemctl", "reboot"], capture_output=True)
+        r = subprocess.run(["systemctl", "reboot"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "systemctl reboot failed").strip())
+
 
 def shutdown_computer():
     if _OS == "Windows":
-        subprocess.run(["shutdown", "/s", "/t", "10"], capture_output=True)
+        r = subprocess.run(
+            ["shutdown", "/s", "/t", "10"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            **_WIN_HIDE,
+        )
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or f"shutdown /s exited {r.returncode}").strip())
     elif _OS == "Darwin":
-        subprocess.run(["osascript", "-e",
-            'tell application "System Events" to shut down'],
-            capture_output=True)
+        r = subprocess.run(["osascript", "-e", 'tell application "System Events" to shut down'],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "macOS shutdown failed").strip())
     else:
-        subprocess.run(["systemctl", "poweroff"], capture_output=True)
+        r = subprocess.run(["systemctl", "poweroff"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "systemctl poweroff failed").strip())
 
 ACTION_MAP: dict[str, callable] = {
     "volume_up":           volume_up,
@@ -962,10 +1266,12 @@ def _detect_action(description: str) -> dict:
 
     low = raw.lower()
 
-    # 2. "set volume to 30", "sesi 30 yap" — a number next to a volume word.
+    # 2. "set volume to 30", "brightness 70", "sesi 30 yap" — a number next to a target word.
     num = re.search(r"(\d{1,3})\s*%?", low)
     if num and any(w in low for w in ("volume", "ses", "sound", "lautstark", "громкость")):
         return {"action": "volume_set", "value": max(0, min(100, int(num.group(1))))}
+    if num and any(w in low for w in ("brightness", "parlaklik", "яркость", "screen bright")):
+        return {"action": "brightness_set", "value": max(0, min(100, int(num.group(1))))}
 
     # 3. Alias phrases.
     for action, phrases in _ALIASES.items():
@@ -999,6 +1305,26 @@ def _suggest(description: str) -> str:
         f"are: {hint}. Which was meant?",
         said=description)
 
+_ACTION_SYNONYMS = {
+    "reboot":            "restart",
+    "power_off":         "shutdown",
+    "poweroff":          "shutdown",
+    "turn_off_pc":       "shutdown",
+    "wifi":              "toggle_wifi",
+    "wi_fi":             "toggle_wifi",
+    "toggle_wi_fi":      "toggle_wifi",
+    "lock":              "lock_screen",
+    "settings":          "open_settings",
+    "system_settings":   "open_settings",
+    "explorer":          "file_explorer",
+    "open_explorer":     "file_explorer",
+    "open_task_manager": "task_manager",
+    "run":               "open_run",
+    "night_mode":        "dark_mode",
+    "display_off":       "sleep_display",
+}
+
+
 def computer_settings(
     parameters: dict = None,
     response=None,
@@ -1023,6 +1349,7 @@ def computer_settings(
             value = detected.get("value")
 
     action = raw_action.lower().strip().replace(" ", "_").replace("-", "_")
+    action = _ACTION_SYNONYMS.get(action, action)
 
     if not action:
         return _suggest(description or raw_action)
@@ -1091,8 +1418,8 @@ def computer_settings(
         return outcome.done("computer_settings", wanted=action,
                             typed=text[:60])
 
-    if action == "press_key":
-        key = str(value or params.get("key", "")).strip()
+    if action in ("press_key", "press", "key"):
+        key = str(value or params.get("key") or params.get("text") or "").strip()
         if not key:
             return outcome.failed("computer_settings",
                                   "no key was given to press", wanted=action)
@@ -1171,6 +1498,13 @@ def computer_settings(
             f"video_player action='seek' instead, which is exact",
             wanted=action, seconds=seconds)
 
+    if action == "close_app":
+        app_target = str(params.get("app_name") or value or params.get("title") or "").strip()
+        if app_target:
+            from actions.computer_control import _close_app
+            return _close_app(app_target)
+        return close_app()
+
     func = ACTION_MAP.get(action)
     if not func:
         return _suggest(raw_action or description)
@@ -1199,18 +1533,22 @@ def computer_settings(
             times = _number(value)
         times = max(1, min(20, times or 1))
 
+    fn_result = None
     try:
         if action in _STEP_ACTIONS:
-            func(step)
+            fn_result = func(step)
         else:
             for i in range(times):
-                func()
+                fn_result = func()
                 if i + 1 < times:
                     time.sleep(0.08)
     except Exception as e:
         print(f"[Settings] Action failed ({action}): {e}")
         return outcome.failed("computer_settings", f"it failed: {e}",
                               wanted=action)
+
+    if isinstance(fn_result, str) and fn_result.startswith("status="):
+        return fn_result
 
     if _before:
         kind, old = _before
