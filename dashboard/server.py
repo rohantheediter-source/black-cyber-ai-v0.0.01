@@ -39,7 +39,9 @@ try:
 except Exception:
     pass
 
-BASE_DIR    = Path(__file__).resolve().parent.parent
+from core.paths import get_data_dir
+
+BASE_DIR    = get_data_dir()
 STATIC_DIR  = Path(__file__).parent / "static"
 WEB_DIST_DIR = Path(__file__).parent / "web_dist"
 # The port people TYPE, and the port the app actually runs on.
@@ -77,9 +79,8 @@ UPLOADS_DIR = _make_uploads_dir()
 
 def _get_gemini_key() -> str | None:
     try:
-        import json as _json
-        with open(BASE_DIR / "config" / "api_keys.json", "r", encoding="utf-8") as f:
-            return _json.load(f).get("gemini_api_key")
+        from memory.config_manager import get_gemini_key
+        return get_gemini_key()
     except Exception:
         return None
 
@@ -902,11 +903,9 @@ class DashboardServer:
             automatically and you will have to accept it once per device.
         """
         try:
-            import json as _json
-            with open(BASE_DIR / "config" / "api_keys.json", "r",
-                      encoding="utf-8") as f:
-                if not _json.load(f).get("dashboard_https"):
-                    return False
+            from memory.config_manager import load_api_keys
+            if not load_api_keys().get("dashboard_https"):
+                return False
         except Exception:
             return False
         certs = BASE_DIR / "config" / "certs"
@@ -1513,11 +1512,9 @@ class DashboardServer:
         # Only make a certificate if HTTPS was actually asked for. Generating
         # one nobody uses just leaves a private key on disk.
         try:
-            import json as _json
-            with open(BASE_DIR / "config" / "api_keys.json", "r",
-                      encoding="utf-8") as f:
-                if _json.load(f).get("dashboard_https"):
-                    _ensure_certs()
+            from memory.config_manager import load_api_keys
+            if load_api_keys().get("dashboard_https"):
+                _ensure_certs()
         except Exception:
             pass
 

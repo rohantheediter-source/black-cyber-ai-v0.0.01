@@ -1,19 +1,103 @@
+import base64
 import functools
 import json
 import os
+import shutil
 import sys
 import threading
 import time
 from pathlib import Path
 
+from core.paths import get_data_dir
+
+
 def get_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+    return get_data_dir()
+
 
 BASE_DIR    = get_base_dir()
 CONFIG_DIR  = BASE_DIR / "config"
 CONFIG_FILE = CONFIG_DIR / "api_keys.json"
+
+_DPAPI_PREFIX = "dpapi:"
+_SECRET_KEYS = frozenset({
+    "gemini_api_key",
+    "openai_api_key",
+    "groq_api_key",
+    "elevenlabs_api_key",
+    "anthropic_api_key",
+    "openrouter_api_key",
+    "deepseek_api_key",
+})
+
+
+def _is_secret_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    return low in _SECRET_KEYS or low.endswith(("_api_key", "_token", "_secret"))
+
+
+def _encrypt_secret(value: str) -> str:
+    if not value:
+        return value
+    if value.startswith(_DPAPI_PREFIX):
+        return value
+    if sys.platform != "win32":
+        return value
+    from core.telegram.security import _dpapi_protect_win
+    ct = _dpapi_protect_win(value.encode("utf-8"))
+    return _DPAPI_PREFIX + base64.b64encode(ct).decode("ascii")
+
+
+def _decrypt_secret(value: str) -> tuple[str | None, bool]:
+    """Return (plaintext_or_None, had_error)."""
+    if not isinstance(value, str):
+        return None, False
+    if not value.startswith(_DPAPI_PREFIX):
+        return value, False
+    if sys.platform != "win32":
+        return None, True
+    raw_b64 = value[len(_DPAPI_PREFIX):]
+    try:
+        from core.telegram.security import _dpapi_unprotect_win
+        raw = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+        pt = _dpapi_unprotect_win(raw).decode("utf-8")
+        return pt, False
+    except Exception:
+        return None, True
+
+
+def _backup_config_once(tag: str) -> None:
+    if not CONFIG_FILE.exists():
+        return
+    bak = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.{tag}.{int(time.time())}.bak")
+    if not bak.exists():
+        try:
+            shutil.copy2(CONFIG_FILE, bak)
+        except OSError:
+            pass
+
+
+def _decrypt_dict_inplace(data: dict) -> tuple[dict, bool, bool]:
+    """Decrypt DPAPI secrets in data. Returns (data, had_corrupt, had_plaintext)."""
+    had_corrupt = False
+    had_plaintext = False
+    for k in list(data.keys()):
+        if not _is_secret_key(k):
+            continue
+        v = data.get(k)
+        if not isinstance(v, str) or not v.strip():
+            continue
+        if v.startswith(_DPAPI_PREFIX):
+            pt, err = _decrypt_secret(v)
+            if err:
+                had_corrupt = True
+                data[k] = None
+                print(f"[Config] Could not decrypt '{k}' (wrong Windows user or corrupt DPAPI ciphertext).")
+            else:
+                data[k] = pt
+        elif sys.platform == "win32":
+            had_plaintext = True
+    return data, had_corrupt, had_plaintext
 
 def ensure_config_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -48,8 +132,25 @@ def _locked(fn):
 
 def _write_config(data: dict) -> None:
     ensure_config_dir()
+    if CONFIG_FILE.exists():
+        try:
+            existing = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and sys.platform == "win32":
+                if any(
+                    _is_secret_key(k) and isinstance(v, str) and v.strip() and not v.startswith(_DPAPI_PREFIX)
+                    for k, v in existing.items()
+                ):
+                    _backup_config_once("pre_dpapi")
+        except Exception:
+            pass
+
+    payload = dict(data)
+    for k, v in list(payload.items()):
+        if _is_secret_key(k) and isinstance(v, str) and v.strip():
+            payload[k] = _encrypt_secret(v.strip())
+
     tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    tmp.write_text(json.dumps(payload, indent=4), encoding="utf-8")
     for attempt in range(20):
         try:
             os.replace(tmp, CONFIG_FILE)
@@ -73,8 +174,13 @@ def _read_for_write() -> dict:
     last = None
     for _ in range(3):
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            data, had_corrupt, _ = _decrypt_dict_inplace(raw)
+            if had_corrupt:
+                _backup_config_once("corrupt")
+            return data
         except (OSError, ValueError) as e:
             last = e
             time.sleep(0.05)
@@ -102,8 +208,19 @@ def load_api_keys() -> dict:
         return {}
     for attempt in range(3):
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            data, had_corrupt, had_plaintext = _decrypt_dict_inplace(raw)
+            if had_corrupt:
+                _backup_config_once("corrupt")
+            if had_plaintext and sys.platform == "win32":
+                try:
+                    with _lock:
+                        _write_config(data)
+                except Exception as exc:
+                    print(f"[Config] Could not upgrade plaintext secret to DPAPI: {exc}")
+            return data
         except Exception as e:
             if attempt == 2:
                 # Plain text: an emoji here raised UnicodeEncodeError on a
@@ -149,7 +266,7 @@ def save_assistant_config(assistant_name: str, user_name: str) -> None:
 # Gemini Live prebuilt voices. Names are proper nouns — identical in every
 # language, so this list is safe to show verbatim in any locale.
 AVAILABLE_VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede"]
-DEFAULT_VOICE    = "Charon"
+DEFAULT_VOICE    = "Aoede"
 
 
 def get_voice() -> str:

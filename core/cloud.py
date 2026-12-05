@@ -88,7 +88,9 @@ from pathlib import Path
 from core.routines.rules import ALL_DAYS, describe_rule, next_fire, parse_days, parse_hhmm, rule_from_args
 from core.routines.rules import hhmm as _hhmm
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from core.paths import get_data_dir, get_resource_dir
+
+BASE_DIR = get_resource_dir()
 
 SCHEME = "bcai-cloud"
 DEFAULT_PORT = 7443
@@ -98,8 +100,8 @@ MAX_BODY = 12_000_000
 
 INSTALL_DIR = Path("/opt/bcai-cloud")
 SERVICE_USER = "bcai"
-STATE_DIR = BASE_DIR / "cloud_state"
-WORKSPACE = BASE_DIR / "workspace"
+STATE_DIR = get_data_dir() / "cloud_state"
+WORKSPACE = get_data_dir() / "workspace"
 
 # The files that go to the server — and therefore the proof that the actions
 # which drive a desktop (open_app, file_controller, send_message, the screen,

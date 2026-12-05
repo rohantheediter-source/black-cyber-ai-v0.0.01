@@ -41,7 +41,8 @@ def _open_gui_log_stream():
     if _GUI_LOG_STREAM is not None:
         return _GUI_LOG_STREAM
     try:
-        log_dir = _Path(__file__).resolve().parent / "logs"
+        from core.paths import get_data_dir as _get_data_dir
+        log_dir = _get_data_dir() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "bcai_desktop.log"
         if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
@@ -80,14 +81,15 @@ except Exception as _e:
 # ─────────────────────────────────────────────────────────────────────────────
 
 if "--telegram-service" in _sys.argv:
-    _TG_APP_DIR = _Path(__file__).resolve().parent
+    from core.paths import get_data_dir as _tg_data_dir, get_resource_dir as _tg_res_dir
+    _TG_APP_DIR = _tg_res_dir()
     if str(_TG_APP_DIR) not in _sys.path:
         _sys.path.insert(0, str(_TG_APP_DIR))
     if getattr(_sys, "frozen", False):
         _TG_EXE_DIR = _Path(_sys.executable).parent
         if str(_TG_EXE_DIR) not in _sys.path:
             _sys.path.insert(0, str(_TG_EXE_DIR))
-        _os.chdir(_TG_EXE_DIR)
+        _os.chdir(_tg_data_dir())
     else:
         _os.chdir(_TG_APP_DIR)
     from core.telegram.service import run_service_main as _run_telegram_service_main
@@ -164,14 +166,15 @@ from core.wake_word            import (
 # again (wake-word mode only).
 WAKE_SLEEP_TIMEOUT = 120.0   # seconds (2 minutes)
 
+from core.paths import get_data_dir, get_resource_dir, migrate_legacy_data_if_needed
+
 def get_base_dir():
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent
+    return get_data_dir()
 
 BASE_DIR        = get_base_dir()
+RESOURCE_DIR    = get_resource_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
-PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
+PROMPT_PATH     = RESOURCE_DIR / "core" / "prompt.txt"
 # The conversation's model. A NAME, not a decision: the ladder lives in
 # core/gemini.py and this is only whichever rung is currently in use, kept here
 # as a module attribute because plugins read it (chat_takeover asks main for it
@@ -400,8 +403,8 @@ def _render_prompt(template: str, values: dict) -> str:
 
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    from memory.config_manager import get_gemini_key
+    return str(get_gemini_key() or "")
 
 
 def _gemini_usable() -> bool:
@@ -822,14 +825,14 @@ class BlackCyberAILive:
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
 
-        _base_dir = Path(__file__).resolve().parent
+        _res_dir = get_resource_dir()
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
 
         # File-backed tools: every actions/*.py with a TOOL dict, discovered the
         # same way plugins are. Reserved names = the inline tools above, so an
         # action can never shadow one.
         self._action_registry = discover_actions(
-            actions_dir=_base_dir / "actions",
+            actions_dir=_res_dir / "actions",
             reserved_names=_inline_names,
             logger=lambda msg: print(f"[Actions] {msg}"),
         )
@@ -837,7 +840,7 @@ class BlackCyberAILive:
         # Plugins must not collide with either an inline tool or a discovered action.
         _core_names = _inline_names | self._action_registry.names()
         self._plugin_registry = discover_plugins(
-            plugins_dir=_base_dir / "plugins",
+            plugins_dir=_res_dir / "plugins",
             core_tool_names=_core_names,
             # Console gets the full boot transcript; the activity log gets only
             # what the user has to know about. Every plugin loading correctly is
@@ -1699,7 +1702,8 @@ class BlackCyberAILive:
         # Load customization from config
         try:
             import platform as _platform
-            _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
+            from memory.config_manager import load_api_keys
+            _cfg = load_api_keys()
             self._asst_name = (_cfg.get("assistant_name") or "Black Cyber AI").strip()
             self._wake_phrase = (_cfg.get("wake_word") or "BCAI").strip() or "BCAI"
             _user_name = (_cfg.get("user_name") or "").strip()
@@ -3594,6 +3598,19 @@ class BlackCyberAILive:
         # for host-API enumeration on the Qt thread.
         audio_devices.prefetch()
 
+        try:
+            from core.runtime_setup import (
+                ensure_ffmpeg_on_path,
+                prompt_and_install_runtime_dependencies_async,
+            )
+            ensure_ffmpeg_on_path()
+            if getattr(sys, "frozen", False) and not getattr(self.ui, "_is_headless", False):
+                _ask = getattr(self.ui, "ask_yes_no", None)
+                if callable(_ask):
+                    prompt_and_install_runtime_dependencies_async(_ask, self.ui.write_log)
+        except Exception as _rt_err:
+            print(f"[RuntimeSetup] Skipped: {_rt_err}")
+
         # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
         try:
             from dashboard.server import DashboardServer
@@ -4214,7 +4231,13 @@ async def _telegram_monitor_watcher(live) -> None:
 
 
 def main():
-    os.chdir(_APP_DIR)
+    try:
+        data_dir = get_data_dir(interactive=True)
+        migrate_legacy_data_if_needed(dst_root=data_dir)
+        os.chdir(data_dir)
+    except Exception as _storage_err:
+        print(f"[BCAI] Persistent storage error: {_storage_err}", file=sys.stderr)
+        sys.exit(1)
 
     if "--telegram-service" in sys.argv:
         from core.telegram.service import run_service_main
