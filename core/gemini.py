@@ -73,11 +73,9 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-if getattr(sys, "frozen", False):
-    _BASE = Path(sys.executable).parent
-else:
-    _BASE = Path(__file__).resolve().parent.parent
+from core.paths import get_data_dir
 
+_BASE = get_data_dir()
 _KEY_FILE = _BASE / "config" / "api_keys.json"
 
 # Ladders, tried left to right. Change a model HERE and the whole app follows.
@@ -382,7 +380,8 @@ def api_key(refresh: bool = False) -> str:
         if _cached_key is not None and not refresh:
             return _cached_key
         try:
-            data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
+            from memory.config_manager import load_api_keys
+            data = load_api_keys()
             new_key = str(data.get("gemini_api_key") or "")
         except Exception:
             new_key = ""

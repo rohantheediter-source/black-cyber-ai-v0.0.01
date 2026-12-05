@@ -49,6 +49,12 @@ logs/
 downloads/
 screenshots/
 dist_new/
+dist_public/
+build_public/
+dist_onefile/
+build_onefile/
+dist_exe/
+build_exe/
 reports/
 uploads/
 memory/tasks/

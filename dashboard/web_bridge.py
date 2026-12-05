@@ -133,7 +133,7 @@ def build_safe_config_snapshot(backend: Any = None) -> dict:
         "input_device_active": audio_devices.resolve(in_dev, "input") is not None if in_dev else True,
         "output_device_active": audio_devices.resolve(out_dev, "output") is not None if out_dev else True,
         "output_volume": out_vol,
-        "ui_color": str(raw.get("ui_color") or "#00d2ff"),
+        "ui_color": str(raw.get("ui_color") or "#ff0003"),
         "hud_style": cm.get_hud_style(),
         "wake_word": cm.get_wake_word(),
         "wake_word_enabled": cm.get_wake_word_enabled(),
@@ -465,7 +465,7 @@ def register_routes(app: FastAPI, server: Any, auth_fn: Callable[[Request], bool
             return JSONResponse({
                 "ok": True,
                 "mode": "live",
-                "voice": getattr(backend, "_active_voice", "Charon"),
+                "voice": getattr(backend, "_active_voice", "Aoede"),
                 "model": getattr(backend, "_active_live_model", "models/gemini-3.1-flash-live-preview"),
                 "queued": True,
             })

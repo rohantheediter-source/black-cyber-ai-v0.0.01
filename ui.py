@@ -285,6 +285,19 @@ class BlackCyberAIUI:
             time.sleep(0.1)
         return bool(self._win._ready and not self._closed)
 
+    def ask_yes_no(self, title: str, text: str) -> bool:
+        """Thread-safe: prompt user on the Qt main thread and return True if accepted."""
+        if self._closed:
+            return False
+        ev = threading.Event()
+        state = {"approved": False, "event": ev}
+        try:
+            self._win._runtime_ask_sig.emit(title, text, state)
+            ev.wait(timeout=120.0)
+            return bool(state.get("approved"))
+        except Exception:
+            return False
+
     def show_content(self, title: str, text: str):
         """Thread-safe: display content in the panel below the HUD."""
         self._win._content_sig.emit(title[:48], text[:4000])

@@ -30,11 +30,13 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+from core.paths import get_data_dir
+
 DEFAULT_WAKE_WORD = "BCAI"
 WAKE_PHRASE = DEFAULT_WAKE_WORD
 # Optional custom openwakeword model stem for "BCAI".
 WAKE_MODEL = "bcai"
-CUSTOM_MODELS_DIR = Path(__file__).resolve().parent.parent / "config" / "wake_models"
+CUSTOM_MODELS_DIR = get_data_dir() / "config" / "wake_models"
 # Score in [0,1]; above this counts as a detection. Tunable per environment.
 DEFAULT_THRESHOLD = 0.5
 # Mic frames arrive at 16 kHz int16; this is the detector's input rate.

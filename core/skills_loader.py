@@ -23,10 +23,11 @@ class SkillInfo:
     skill_dir: Path
 
 
+from core.paths import get_resource_dir
+
+
 def _default_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+    return get_resource_dir()
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:

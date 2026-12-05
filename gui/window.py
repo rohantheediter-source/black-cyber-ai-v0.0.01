@@ -117,6 +117,7 @@ class MainWindow(QMainWindow):
     _confirm_sig    = pyqtSignal(str, str)   # (title, detail) — irreversible-action gate
     _confirm_hide_sig = pyqtSignal()
     _wake_dl_sig    = pyqtSignal(bool, str)  # wake-word install finished (ok, message)
+    _runtime_ask_sig = pyqtSignal(str, str, object)  # (title, detail, state_dict)
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
@@ -133,10 +134,9 @@ class MainWindow(QMainWindow):
         self._assistant_name: str = (_cfg.get("assistant_name") or "Black Cyber AI").strip()
         _display = self._assistant_name.upper()
 
-        # Apply the saved UI colour BEFORE panels/stylesheets are built
+        # Apply the saved UI colour (or default #ff0003) BEFORE panels/stylesheets are built
         _ui_color = (_cfg.get("ui_color") or "").strip()
-        if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
-            apply_ui_accent(_ui_color)
+        apply_ui_accent(_ui_color or DEFAULT_UI_COLOR)
 
         self.setWindowTitle(f"{_display} — {APP_VERSION}")
         self.setMinimumSize(_MIN_W, _MIN_H)
@@ -444,6 +444,7 @@ class MainWindow(QMainWindow):
             pass
         self._quit_sig.connect(self.close)
         self._raise_sig.connect(self._bring_to_front)
+        self._runtime_ask_sig.connect(self._on_runtime_ask)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -510,8 +511,7 @@ class MainWindow(QMainWindow):
             # Reuse camera index detected by screen_processor (cached in api_keys.json)
             cam_idx = 0
             try:
-                import json as _j
-                cfg = _j.loads((CONFIG_DIR / "api_keys.json").read_text())
+                cfg = _read_full_config()
                 cam_idx = int(cfg.get("camera_index", 0))
             except Exception:
                 pass
@@ -1049,27 +1049,36 @@ class MainWindow(QMainWindow):
         Create a desktop shortcut on Windows / macOS / Linux.
         Never opens a terminal, console, or PowerShell window on any platform.
         """
-        import stat as _stat
-        script  = Path(__file__).resolve().parent.parent / "main.py"
+        from core.paths import get_resource_dir
+        frozen = getattr(sys, "frozen", False)
+        script  = Path(sys.executable) if frozen else (Path(__file__).resolve().parent.parent / "main.py")
         python  = Path(sys.executable)
         desktop = self._get_desktop_dir()
 
         # Arc-reactor icon (.ico — also exported as .png for Linux/macOS)
-        ico_path = Path(__file__).resolve().parent.parent / "config" / "bcai.ico"
+        ico_path = get_resource_dir() / "config" / "bcai.ico"
         if not ico_path.exists():
-            self._build_bcai_icon(ico_path)
+            ico_path = CONFIG_DIR / "bcai.ico"
+            if not ico_path.exists():
+                self._build_bcai_icon(ico_path)
 
         try:
             _os = platform.system()
 
             # ── Windows ───────────────────────────────────────────────────────
             if _os == "Windows":
-                pythonw  = python.parent / "pythonw.exe"
-                target   = str(pythonw if pythonw.exists() else python)
+                if frozen:
+                    target = str(python)
+                    args = ""
+                    workdir = str(python.parent)
+                else:
+                    pythonw = python.parent / "pythonw.exe"
+                    target = str(pythonw if pythonw.exists() else python)
+                    args = str(script)
+                    workdir = str(script.parent)
                 lnk      = str(desktop / "Black Cyber AI.lnk")
                 icon_loc = str(ico_path) if ico_path.exists() else f"{target},0"
-                self._create_lnk_windows(lnk, target, str(script),
-                                         str(script.parent), icon_loc)
+                self._create_lnk_windows(lnk, target, args, workdir, icon_loc)
 
             # ── macOS — proper .app bundle (no Terminal window) ───────────────
             elif _os == "Darwin":
@@ -2434,6 +2443,7 @@ class MainWindow(QMainWindow):
     def _toggle_autostart(self):
         currently_on = self._check_autostart()
         try:
+            frozen = getattr(sys, "frozen", False)
             script = str(Path(__file__).resolve().parent.parent / "main.py")
             if _OS == "Windows":
                 import winreg
@@ -2442,10 +2452,13 @@ class MainWindow(QMainWindow):
                 if currently_on:
                     winreg.DeleteValue(reg, "BlackCyberAI")
                 else:
-                    pythonw = Path(sys.executable).parent / "pythonw.exe"
-                    exe = str(pythonw if pythonw.exists() else sys.executable)
-                    winreg.SetValueEx(reg, "BlackCyberAI", 0, winreg.REG_SZ,
-                                      f'"{exe}" "{script}"')
+                    if frozen:
+                        cmd = f'"{sys.executable}"'
+                    else:
+                        pythonw = Path(sys.executable).parent / "pythonw.exe"
+                        exe = str(pythonw if pythonw.exists() else sys.executable)
+                        cmd = f'"{exe}" "{script}"'
+                    winreg.SetValueEx(reg, "BlackCyberAI", 0, winreg.REG_SZ, cmd)
                 winreg.CloseKey(reg)
             elif _OS == "Darwin":
                 plist_dir = Path.home() / "Library" / "LaunchAgents"
@@ -3104,6 +3117,24 @@ class MainWindow(QMainWindow):
         self._apply_state("LISTENING")
         self._assistant_name = _read_full_config().get("assistant_name", "Black Cyber AI") or "Black Cyber AI"
         self._log.append_log(f"SYS: Initialised. OS={os_name.upper()}. {self._assistant_name} online.")
+
+    def _on_runtime_ask(self, title: str, text: str, state: dict) -> None:
+        from PyQt6.QtWidgets import QMessageBox
+        try:
+            res = QMessageBox.question(
+                self,
+                title,
+                text,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            state["approved"] = res == QMessageBox.StandardButton.Yes
+        except Exception:
+            state["approved"] = False
+        finally:
+            ev = state.get("event")
+            if ev is not None:
+                ev.set()
 
     def _bring_to_front(self) -> None:
         """Show and focus the desktop HUD window (used on startup and second launch)."""
